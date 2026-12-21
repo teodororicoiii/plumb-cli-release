@@ -1,0 +1,4063 @@
+#!/usr/bin/env bash
+# plumb - The platform for Kubernetes upgrade readiness and compatibility checks
+#
+# This is a plain shell script. Open it in any text editor and read every line.
+#
+# In this build, "collect" and "unmask" are REAL. collect runs kubectl,
+# read-only, and writes three files. unmask puts real names back into a yaml,
+# html or csv file. "check --local" is REAL: it reads two files on this machine.
+# Four commands are REAL once 'plumb configure' has saved an address and a
+# key: "upload" sends the one masked file, "check" asks the service to check
+# it and fetches the result, "list" asks the service for your account's runs,
+# and "delete" removes one run from the service. All four use https with curl. The only network commands in this
+# script are the three curl calls in the upload section (service_token,
+# service_upload, service_call). Every other command still only prints what it
+# would do, with short pauses, writes blank data files, and uses no network.
+# The figures those other commands print are sample data.
+#
+# Written for bash 3.2 and later, so it runs the same on macOS and Linux.
+
+set -u
+
+VERSION="0.25.0"
+PROG="plumb"
+TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
+
+# The public half of the key that signs released copies of rules.yaml. The
+# private half is never in this project. A rules file that has a signature
+# file beside it (rules.yaml.sig) must match it under this key, or it is
+# refused. 'rules/release.sh' makes both files.
+RULES_PUBKEY="-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEmyTi18oZTw4AxM7cAMOT09/ckxpw
+F99jlOVQiN9SWhNXReRyJM9IrkZbYSONCBZFMdtgGsODSjEXPlBS9FFHbw==
+-----END PUBLIC KEY-----"
+
+# Shown on collect, upload, check and version. Mock-up values.
+COMPANY="Plumb Inc."
+WEBSITE="https://plumb.sh"
+FOUNDER="Teodoro A. Rico III"
+
+EXIT_OK=0
+EXIT_FAIL=1
+EXIT_USAGE=2
+EXIT_BLOCKED=3      # a check, local or online, ran and found a critical or high item
+
+# File names written by "collect". Each run gets its own run ID, so the real
+# names are set in cmd_collect, for example UPLOAD-masked-PLB-7K3Q-9F2A.yaml
+F_MASKED=""
+F_REFERENCE=""
+F_UNMASKED=""
+
+# ---------------------------------------------------------------- appearance
+
+USE_COLOR=1
+FAST="${PLUMB_FAST:-0}"          # PLUMB_FAST=1 or --fast skips the pauses
+IS_TTY=0
+[ -t 1 ] && IS_TTY=1
+[ "$IS_TTY" -eq 0 ] && USE_COLOR=0
+[ -n "${NO_COLOR:-}" ] && USE_COLOR=0
+
+UTF8=0
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *UTF-8*|*utf-8*|*UTF8*|*utf8*) UTF8=1 ;;
+esac
+
+set_style() {
+  if [ "$USE_COLOR" -eq 1 ]; then
+    B=$'\033[1m'; DIM=$'\033[2m'; R=$'\033[0m'
+    BLUE=$'\033[38;5;33m'; GOLD=$'\033[38;5;214m'; GREEN=$'\033[38;5;35m'
+    RED=$'\033[38;5;160m'; GREY=$'\033[38;5;245m'
+    # Solid blocks for the verdict. Blinking is ignored by terminals without it.
+    BG_RED=$'\033[1;97;41m'; BG_GOLD=$'\033[1;30;43m'; BG_GREEN=$'\033[1;97;42m'; BLINK=$'\033[5m'
+  else
+    B=""; DIM=""; R=""; BLUE=""; GOLD=""; GREEN=""; RED=""; GREY=""
+    BG_RED=""; BG_GOLD=""; BG_GREEN=""; BLINK=""
+  fi
+  if [ "$UTF8" -eq 1 ]; then
+    OK_MARK="✓"; WARN_MARK="!"; ERR_MARK="✗"; DOT="·"; ARROW="→"; RULE="─"
+    FRAMES=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+  else
+    OK_MARK="ok"; WARN_MARK="!"; ERR_MARK="x"; DOT="-"; ARROW="->"; RULE="-"
+    FRAMES=("|" "/" "-" "\\")
+  fi
+}
+set_style
+
+CURSOR_HIDDEN=0
+show_cursor() {
+  if [ "$CURSOR_HIDDEN" -eq 1 ]; then printf '\033[?25h'; CURSOR_HIDDEN=0; fi
+}
+on_interrupt() { show_cursor; printf '\n%sStopped.%s\n' "$DIM" "$R"; exit 130; }
+trap show_cursor EXIT
+trap on_interrupt INT TERM
+
+rule() {
+  local i=0 line=""
+  while [ "$i" -lt 60 ]; do line="${line}${RULE}"; i=$((i + 1)); done
+  printf '%s%s%s\n' "$GREY" "$line" "$R"
+}
+
+banner() {    # banner "<command title>"
+  printf '\n%s%s%s %s%s%s  %s%s %s%s\n' "$B" "$BLUE" "$PROG" "$R" "$DIM" "$VERSION" "$DOT" "$R" "$DIM" "$TAGLINE$R"
+  rule
+  printf '%s%s%s\n' "$B" "$1" "$R"
+  printf '%s%s Echo build: nothing is read or sent. Data files it writes are blank. Figures are sample data.%s\n\n' "$GOLD" "$WARN_MARK" "$R"
+}
+
+about() {
+  printf '  %s%-11s%s %s\n' "$GREY" "Company" "$R" "$COMPANY"
+  printf '  %s%-11s%s %s\n' "$GREY" "Website" "$R" "$WEBSITE"
+  printf '  %s%-11s%s %s\n' "$GREY" "Founded by" "$R" "$FOUNDER"
+}
+
+section() { printf '\n%s%s%s\n' "$B" "$1" "$R"; }
+info()    { printf '  %s%s%s\n' "$DIM" "$1" "$R"; }
+kv()      { printf '  %s%-18s%s %s\n' "$GREY" "$1" "$R" "$2"; }
+okline()  { printf '  %s%s%s %s\n' "$GREEN" "$OK_MARK" "$R" "$1"; }
+warn()    { printf '  %s%s%s %s\n' "$GOLD" "$WARN_MARK" "$R" "$1"; }
+next()    { printf '\n%s%s Next:%s %s\n\n' "$BLUE" "$ARROW" "$R" "$1"; }
+
+die_usage() {  # die_usage "<message>" ["<command>"]
+  printf '%s%s %s%s\n' "$RED" "$ERR_MARK" "$1" "$R" >&2
+  if [ -n "${2:-}" ]; then
+    printf "Run '%s help %s' to see how to use it.\n" "$PROG" "$2" >&2
+  else
+    printf "Run '%s help' to see the commands.\n" "$PROG" >&2
+  fi
+  exit "$EXIT_USAGE"
+}
+
+die_fail() {
+  printf '%s%s %s%s\n' "$RED" "$ERR_MARK" "$1" "$R" >&2
+  exit "$EXIT_FAIL"
+}
+
+# step "<label>" <tenths of a second> ["<result shown after the tick>"]
+# Shows a spinner while it "works", then a tick. Without a terminal, or with
+# --fast, it prints the finished line straight away.
+step() {
+  local label="$1" tenths="$2" result="${3:-}" i=0 n=${#FRAMES[@]}
+  if [ "$IS_TTY" -eq 1 ] && [ "$FAST" != "1" ]; then
+    printf '\033[?25l'; CURSOR_HIDDEN=1
+    while [ "$i" -lt "$tenths" ]; do
+      printf '\r  %s%s%s %s' "$BLUE" "${FRAMES[$((i % n))]}" "$R" "$label"
+      sleep 0.1
+      i=$((i + 1))
+    done
+    printf '\r\033[K'
+    show_cursor
+  elif [ "$FAST" != "1" ]; then
+    sleep "$((tenths / 10))"
+  fi
+  if [ -n "$result" ]; then
+    printf '  %s%s%s %s  %s%s%s\n' "$GREEN" "$OK_MARK" "$R" "$label" "$DIM" "$result" "$R"
+  else
+    printf '  %s%s%s %s\n' "$GREEN" "$OK_MARK" "$R" "$label"
+  fi
+}
+
+# collecting "<label>" "<result>" <tenths per item> "<item>" ["<item>" ...]
+# Like step, but shows beside the spinner what is being read at this moment.
+# With --verbose every item also stays on screen as its own line.
+VERBOSE=0
+collecting() {
+  local label="$1" result="$2" tenths="$3" i=0 f=0 n=${#FRAMES[@]} item=""
+  shift 3
+  if [ "$VERBOSE" -eq 1 ]; then printf '  %s%s%s\n' "$B" "$label" "$R"; fi
+  for item in "$@"; do
+    if [ "$IS_TTY" -eq 1 ] && [ "$FAST" != "1" ]; then
+      printf '\033[?25l'; CURSOR_HIDDEN=1
+      i=0
+      while [ "$i" -lt "$tenths" ]; do
+        printf '\r\033[K  %s%s%s %s  %s%s %s%s' "$BLUE" "${FRAMES[$((f % n))]}" "$R" "$label" "$DIM" "$ARROW" "$item" "$R"
+        sleep 0.1
+        i=$((i + 1)); f=$((f + 1))
+      done
+      printf '\r\033[K'
+      show_cursor
+    fi
+    if [ "$VERBOSE" -eq 1 ]; then printf '      %s%s %s%s\n' "$DIM" "$DOT" "$item" "$R"; fi
+  done
+  printf '  %s%s%s %s  %s%s%s\n' "$GREEN" "$OK_MARK" "$R" "$label" "$DIM" "$result" "$R"
+}
+
+# write_blank "<file>"  -> creates an empty file (echo build only).
+write_blank() {
+  : > "$1" 2>/dev/null || die_fail "Cannot write '$1'. Check the folder exists and you may write to it."
+}
+
+# keep_existing "<file>" <force>  -> stops if a file with content is in the way.
+keep_existing() {
+  if [ -s "$1" ] && [ "$2" -eq 0 ]; then
+    die_fail "'$1' already exists and is not empty. Move it away, or add --force to replace it."
+  fi
+}
+
+# confirm "<question>"  -> returns 0 for yes. Honors -y/--yes.
+confirm() {
+  local answer=""
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    printf '  %s %s(yes, from --yes)%s\n' "$1" "$DIM" "$R"
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    die_usage "This step asks a question, and there is no terminal to answer it. Add --yes to continue without asking."
+  fi
+  printf '  %s%s%s (y | n) ' "$B" "$1" "$R"
+  read -r answer
+  case "$answer" in
+    y|Y|yes|YES|Yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+need_value() {   # need_value "<flag>" <args left> "<command>"
+  [ "$2" -ge 2 ] || die_usage "The option $1 needs a value." "$3"
+}
+
+timestamp() { date '+%Y-%m-%d-%H%M%S'; }
+
+# ---------------------------------------------------------------- help texts
+
+usage_main() {
+  cat <<EOT
+
+${B}${BLUE}${PROG}${R} ${DIM}${VERSION}${R}  ${DOT} ${TAGLINE}
+
+${B}Usage${R}
+  ${PROG} <command> [options]
+
+${B}Commands${R}
+  ${B}configure${R}  Set up once, with the address and key we sent you
+  ${B}collect${R}    Read the cluster through kubectl and write three files  ${DIM}(real)${R}
+  ${B}upload${R}     Send the masked file of a run
+  ${B}check${R}      Ask: can this cluster go to a target version?        ${DIM}(real)${R}
+  ${B}list${R}       Show your runs and their checks, here and on the service
+             (also: status, -l; --local or --remote for one side)
+  ${B}delete${R}     Delete one run from the service, with its checks
+  ${B}summary${R}    Show the result of a check, here in the terminal     ${DIM}(real after a check)${R}
+  ${B}download${R}   Fetch the full report of a check
+  ${B}unmask${R}     Put the real names back, using your reference file      ${DIM}(real)${R}
+  ${B}rules${R}      Show or update the rules table for local checks      ${DIM}(status is real)${R}
+  ${B}help${R}       Show this help, or the help for one command
+  ${B}version${R}    Show the version
+
+${B}Options for every command${R}
+  -h, --help       Show help
+  -V, --version    Show the version
+  -l, --list       List your runs; add a run ID to show one run
+      --no-color   Plain text, no colours
+      --fast       Skip the pauses (echo build only)
+
+${B}The usual order${R}
+  configure  ${ARROW}  collect  ${ARROW}  upload  ${ARROW}  check --target  ${ARROW}  summary  ${ARROW}  download  ${ARROW}  unmask
+  At any time: list.  To remove a run from the service: delete.
+
+Every run of collect gets a run ID, such as PLB-7K3Q-9F2A. One upload can be
+checked against several target versions; each check uses one run.
+
+Run '${PROG} help <command>' for the options of one command.
+
+EOT
+}
+
+usage_collect() {
+  cat <<EOT
+
+${B}${PROG} collect${R}  ${DOT} read the cluster, write three files
+
+${B}Usage${R}
+  ${PROG} collect [--context <name>] [--kubeconfig <file>] [-d <folder>]
+                [--label <text>] [--verify] [--debug] [-f] [-y]
+
+${B}Options${R}
+      --context <name>      Use this kubectl context (default: the current one)
+      --kubeconfig <file>   Use this kubectl config file (default: kubectl's own)
+  -d, --dir <folder>        Where to write the files (default: this folder)
+      --label <text>        Your own name for this run, such as nonprod. Saved
+                            only in the two files you keep, never in the upload
+      --verify              Unmask the masked file and compare it with the
+                            unmasked copy, to prove masking changed names only
+      --debug               Keep the raw rows in a temporary folder, to help
+                            find a problem. That folder holds real names
+  -f, --force               Replace files of the same name if they exist
+  -y, --yes                 Do not ask before reading the cluster
+
+${B}What it writes${R}  (each name carries the run ID)
+  UPLOAD-masked-<run id>.yaml     Names replaced by placeholders. The only file you send.
+  KEEP-reference-<run id>.yaml    Which placeholder stands for which name. Keep it.
+  KEEP-unmasked-<run id>.yaml     What was collected, before masking. Keep it.
+
+This command is real in this build. It uses only read-only kubectl commands
+(get, api-versions, auth can-i, config view) and no network other than
+kubectl's own connection. It never reads Secrets, ConfigMaps, environment
+variables or logs.
+
+EOT
+}
+
+usage_check() {
+  cat <<EOT
+
+${B}${PROG} check${R}  ${DOT} can this cluster go to a target version?
+
+${B}Usage${R}
+  ${PROG} check [<run id>] -t <version> [-y]                           online
+  ${PROG} check [<run id>] -t <version> --local [-d <folder>] [--rules <file>] [-i <file>]
+
+${B}Options${R}
+  <run id>               Which run to check. Without it: the only run in
+                         this folder
+  -t, --target <version> The version you want to go to, such as 1.35.
+                         Required. In a terminal, ${PROG} asks if it is missing
+      --wait             Not needed any more: the online check answers at
+                         once. Accepted and ignored
+  -y, --yes              Never ask; a missing target is then an error
+
+${B}Local check${R}  ${DIM}(real)${R}
+  -d, --dir <folder>     Where your collected files are (default: this
+                         folder). Only for --local: an online check is made
+                         by the service and reads no folder
+      --local            Check on this machine, from the rules table only.
+                         Nothing is sent, no upload is needed, no run is used
+      --rules <file>     The rules table. Without it ${PROG} looks for
+                         rules.yaml in this folder, beside ${PROG}, then in
+                         ~/.plumb, or takes the path in PLUMB_RULES
+  -i, --input <file>     Check this collected file instead of a run ID
+
+${B}Online or local${R}
+  Both run the same check, from the rules table, and end with a verdict:
+  BLOCKED (a critical or high item was found; exit code 3), REVIEW NEEDED
+  (critical or high items to check by hand; exit code 0) or NO BLOCKERS
+  FOUND (exit code 0).
+
+  Online   no flag. Real once '${PROG} configure' has saved an address and a
+           key; until then an echo that prints sample steps. The service
+           checks the masked file that '${PROG} upload' sent, with its own
+           copy of the rules, and keeps the check under the run with a check
+           ID. ${PROG} shows the result and keeps it, with the to-do file
+           todos-<run id>-to-<version>.csv, in the folder you are in. Fetch
+           the HTML report to any folder: ${PROG} download <run id> -d <folder>. Names are placeholders; put the
+           real ones back with '${PROG} unmask'. Add-ons are not checked yet.
+  Local    --local. Nothing is sent and no upload is needed.
+           It runs here, on KEEP-unmasked-<run id>.yaml, so the result shows
+           your real names: the points of the pre-flight check that the
+           rules table covers. It also writes the findings to
+           todos-<run id>-to-<version>-local.csv. See it again any time
+           with: ${PROG} summary
+
+Your cluster's current version is already in the collected file. The same
+run can be checked against other versions without collecting again.
+
+${B}Examples${R}
+  ${PROG} check PLB-7K3Q-9F2A --target 1.35
+  ${PROG} check PLB-7K3Q-9F2A -t 1.33 --wait
+  ${PROG} check --target 1.35 --local
+  ${PROG} check PLB-7K3Q-9F2A -t 1.35 --local -d output
+  ${PROG} check -t 1.32 --local -i UPLOAD-masked-PLB-7K3Q-9F2A.yaml   ${DIM}placeholders, safe to show others${R}
+
+EOT
+}
+
+usage_upload() {
+  cat <<EOT
+
+${B}${PROG} upload${R}  ${DOT} send the masked file
+
+${B}Usage${R}
+  ${PROG} upload [<run id>] [-n <name>] [-a <note>] [-d <folder>] [-y]
+
+${B}Options${R}
+  <run id>                   Which run to send. Without it: the only run in
+                             this folder, or the latest one collected
+  -n, --name <name>          A name for this report, shown on its cover.
+                             Without it: the run ID
+  -a, --annotate <note>      A short note about this report, in your own words
+  -d, --dir <folder>         Where your files are (default: this folder)
+  -i, --input <file>         Name the masked file directly, in place of a run ID
+  -y, --yes                  Do not ask before sending
+
+This command is real once '${PROG} configure' has saved an address and a key.
+Until then it is an echo: it prints sample steps and sends nothing.
+
+No link is needed. The address and your key come from '${PROG} configure'.
+Your key is sent once, to get a transaction token that is valid for one hour.
+The file is sent with that token, over https, with curl.
+
+The service stores the file under your account and the run ID. A run ID's
+file never changes: sending the same file again is fine, and a different
+file under a run ID that is already stored is refused.
+
+Uploading does not check anything. Ask your question next with '${PROG} check'.
+
+The name and the note are sent exactly as you type them; they are not
+masked. Leave out real system, project or company names.
+
+It sends one file, and only if that file carries the masked marker.
+
+${B}Examples${R}
+  ${PROG} upload
+  ${PROG} upload PLB-7K3Q-9F2A -n "Non-production, December" \\
+        -a "First check before the Q1 upgrade"
+
+EOT
+}
+
+usage_download() {
+  cat <<EOT
+
+${B}${PROG} download${R}  ${DOT} fetch the full report of a check
+
+${B}Usage${R}
+  ${PROG} download [<run id>] [-t <version>] [-d <folder>] [-f]
+
+${B}Options${R}
+  <run id>               Which run. Without it: the only run in this folder
+  -t, --target <version> The latest check against this version. Without it:
+                         the latest check of the run
+  -d, --dir <folder>     Where to save the files (default: this folder).
+                         It is only the destination: the check is found on
+                         the service, wherever '${PROG} check' was typed
+  -f, --force            Replace files of the same name if they exist
+
+It writes report-<run id>-to-<version>.html and todos-<run id>-to-<version>.csv.
+The report arrives masked. Use '${PROG} unmask' to put the real names back.
+
+Real once '${PROG} configure' has saved an address and a key: it asks the
+service for the run's latest check and fetches that check's files. Until
+then it is an echo and writes blank files.
+
+EOT
+}
+
+usage_configure() {
+  cat <<EOT
+
+${B}${PROG} configure${R}  ${DOT} set up once
+
+${B}Usage${R}
+  ${PROG} configure [--address <https address>]
+  ${PROG} configure --show
+  ${PROG} configure --remove
+
+${B}Options${R}
+      --address <address>   The service address, to skip that question
+      --show                Show the saved address, and the key with all but
+                            its last four characters hidden
+      --remove              Delete the saved configuration from this machine
+  -y, --yes                 Do not ask before replacing or removing
+
+It asks for the address and your key, both from the message we sent you, and
+saves them in a file only you can read:
+  ${CONFIG_FILE}
+
+The key is typed without being shown and is never accepted on the command
+line, so it does not end up in your shell history.
+
+${B}For automation${R}
+  The environment variables PLUMB_ADDRESS and PLUMB_API_KEY, when set, are
+  used in place of the file. PLUMB_CONFIG names a different config file.
+
+EOT
+}
+
+usage_summary() {
+  cat <<EOT
+
+${B}${PROG} summary${R}  ${DOT} the result of a check, in a few lines
+
+${B}Usage${R}
+  ${PROG} summary [<run id>] [-t <version>] [--local] [-r <reference file>] [-d <folder>]
+  ${PROG} summary [<run id>] [-t <version>] --remote
+
+${B}Options${R}
+  <run id>                 Which run. Without it: the only run in this folder
+  -t, --target <version>   Which check of that run. Without it: the latest
+      --local              The result saved on this machine. This is what
+                           summary shows when neither flag is given
+      --remote             Ask the service for the run's latest check and
+                           show that. Real; reads no folder, saves nothing
+  -r, --reference <file>   Show real names in the summary. Without it,
+                           names appear as placeholders
+  -d, --dir <folder>       Where your files are (default: this folder)
+  -i, --input <file>       Name a downloaded report directly
+
+If the report is already downloaded, it is read from this machine. If not,
+the result is fetched from the service. The summary says which.
+
+After a local check (${PROG} check --local), summary shows that result again
+from this machine, with the same names the check showed.  ${DIM}(real)${R}
+
+Not sure of the run ID?  ${PROG} list
+
+EOT
+}
+
+usage_list() {
+  cat <<EOT
+
+${B}${PROG} list${R}  ${DOT} your runs and their checks, here and on the service
+
+${B}Usage${R}
+  ${PROG} list   [<run id>] [--local | --remote] [-d <folder>]
+  ${PROG} status [<run id>] ...      the same thing
+  ${PROG} -l     [<run id>] ...      the same thing
+
+${B}Options${R}
+  <run id>             Show one run: its dates, status, checks and files
+      --local          This machine only: the files in the folder. Asks nothing
+      --remote         The service only: every run of your account
+  -d, --dir <folder>   Which folder to look in (default: this folder)
+
+${B}Where it looks${R}
+  no flag     Both, side by side, when '${PROG} configure' has saved an address
+              and a key. Otherwise this folder only, and it says so.
+  --local     The folder. Run IDs come from file names; dates and status from
+              a small local notebook (${RUNS_LOG}). Nothing is sent anywhere.
+  --remote    The service. This part is real: your key is sent once, for a
+              one-hour token, and the service answers with your account's runs
+              and the checks of each. No file is sent or fetched.
+
+-d only names the folder. It never chooses between here and the service;
+--local and --remote do that.
+
+A run can be in one place and not the other: collected but never sent
+("Not on the service"), or sent from another machine or by a colleague
+("No files here"). The service lists runs of the whole account.
+
+Local status words: Collected, Uploaded, Checking, Ready, Report downloaded,
+Unmasked. "checked 1.35: blocked" is the latest local check. On the service:
+Uploaded, Checked, Refused, Upload not finished, Being deleted.
+
+${B}Examples${R}
+  ${PROG} list
+  ${PROG} list --local -d ~/clusters/prod
+  ${PROG} list PLB-7K3Q-9F2A
+  ${PROG} list --remote
+
+EOT
+}
+
+usage_delete() {
+  cat <<EOT
+
+${B}${PROG} delete${R}  ${DOT} delete one run from the service
+
+${B}Usage${R}
+  ${PROG} delete <run id> [-d <folder>] [-y]
+
+${B}Options${R}
+  <run id>             Which run to delete. It must be given; there is no default
+  -d, --dir <folder>   The folder whose local notebook should note the delete
+                       (default: this folder)
+  -y, --yes            Do not ask before deleting
+
+This command is real, and only works once '${PROG} configure' has saved an
+address and a key.
+
+It deletes the whole run on the service: its entry, its masked file, and
+every check with its files. One check cannot be deleted on its own. It
+cannot be undone; to have the run there again, upload it again.
+
+It never touches this machine: your KEEP and UPLOAD files, local checks and
+to-do files stay where they are. Remove those yourself if you want to.
+
+Any key of your account can delete any run of your account.
+
+${B}Examples${R}
+  ${PROG} delete PLB-7K3Q-9F2A
+  ${PROG} delete PLB-7K3Q-9F2A -y
+
+EOT
+}
+
+usage_unmask() {
+  cat <<EOT
+
+${B}${PROG} unmask${R}  ${DOT} put the real names back
+
+${B}Usage${R}
+  ${PROG} unmask -r <reference file> -i <input file> [-o <file or folder>] [--type <type>] [-f]
+
+${B}Options${R}
+  -r, --reference <file>   Your reference file from '${PROG} collect'   (required)
+  -i, --input <file>       The masked file to unmask                  (required)
+  -o, --output <file>      Where to write the result: a file name, or a
+                           folder. In a folder, and without -o, the copy is
+                           named <name>-unmasked-<date-time>.<ending>.
+                           Without -o it is written beside the input file
+      --type <type>        csv, html or yaml. Taken from the input's file
+                           ending; use this only if that is missing or wrong
+  -f, --force              Replace the output file if it already exists
+
+This command is real in this build, for yaml, html and csv files. It reads
+two files on this machine and writes one. It uses no network.
+
+The output is always the same type as the input. The input is never changed.
+The reference file and the input must carry the same run ID.
+
+${B}Examples${R}
+  ${PROG} unmask -r KEEP-reference-PLB-7K3Q-9F2A.yaml -i report-PLB-7K3Q-9F2A-to-1.35.html
+  ${PROG} unmask -r KEEP-reference-PLB-7K3Q-9F2A.yaml -i todos-PLB-7K3Q-9F2A-to-1.35.csv -o todos-real.csv
+  ${PROG} unmask -r KEEP-reference-PLB-7K3Q-9F2A.yaml -i UPLOAD-masked-PLB-7K3Q-9F2A.yaml
+  ${PROG} unmask -r out/KEEP-reference-PLB-7K3Q-9F2A.yaml -i out/report-PLB-7K3Q-9F2A-to-1.35.html -o real-names
+
+EOT
+}
+
+usage_rules() {
+  cat <<EOT
+
+${B}${PROG} rules${R}  ${DOT} the rules table that a local check reads
+
+${B}Usage${R}
+  ${PROG} rules [status] [--rules <file>]
+  ${PROG} rules update [-o <file>] [-f]
+
+${B}Actions${R}
+  status     Show the installed rules: file, version, release and expiry
+             dates, the versions covered, the number of rows and whether
+             the signature matches.  ${DIM}(real)${R}
+             '${PROG} rules' with no action does the same
+  update     Fetch the service's rules and their signature with your API
+             key, check the signature and save both to ~/.plumb/.
+             Rules that fail the check are never installed.
+             ${DIM}(real once '${PROG} configure' has saved an address and a key;
+             an echo before that)${R}
+
+${B}Options${R}
+  -o, --output <file>   update: save the rules to this file or folder instead,
+                        to carry into a site with no outside network. The
+                        signature is saved beside it, as <file>.sig
+  -f, --force           update: replace the output file if it exists, or
+                        fetch again a version you already have
+      --rules <file>    status: look at this file
+
+Offline mode is part of the top plan. The rules carry an expiry date; after
+it, a local check still runs and shows a warning until the rules are updated.
+
+A released copy of the rules comes with a signature file, rules.yaml.sig,
+kept beside it. A local check refuses rules that do not match their
+signature. Rules with no signature file run, with a warning. Checking the
+signature needs openssl, and so does '${PROG} rules update'.
+
+A local check looks for rules.yaml in this folder, then beside ${PROG}, then
+in ~/.plumb, where 'rules update' saves it.
+
+${B}Examples${R}
+  ${PROG} rules
+  ${PROG} rules update
+  ${PROG} rules update -o ./rules.yaml
+
+EOT
+}
+
+show_help_for() {
+  case "${1:-}" in
+    "")       usage_main ;;
+    configure) usage_configure ;;
+    status)   usage_list ;;
+    collect)  usage_collect ;;
+    check)    usage_check ;;
+    upload)   usage_upload ;;
+    download) usage_download ;;
+    summary)  usage_summary ;;
+    list)     usage_list ;;
+    delete)   usage_delete ;;
+    unmask)   usage_unmask ;;
+    rules)    usage_rules ;;
+    help|version) usage_main ;;
+    *) die_usage "There is no command called '$1'." ;;
+  esac
+}
+
+# ---------------------------------------------------------------- run IDs
+
+# new_run_id  -> prints a new ID such as PLB-7K3Q-9F2A. Letters and digits
+# that are easy to confuse (0 O 1 I) are left out.
+new_run_id() {
+  local chars="ABCDEFGHJKLMNPQRSTUVWXYZ23456789" id="" i=0
+  while [ "$i" -lt 8 ]; do
+    id="${id}${chars:$((RANDOM % 32)):1}"
+    i=$((i + 1))
+  done
+  printf 'PLB-%s-%s' "${id:0:4}" "${id:4:4}"
+}
+
+# run_id_in "<text>"  -> prints the run ID found in a file name, or nothing.
+run_id_in() {
+  local re='PLB-[A-Z0-9]{4}-[A-Z0-9]{4}'
+  if [[ "$1" =~ $re ]]; then printf '%s' "${BASH_REMATCH[0]}"; fi
+}
+
+# only_file "<folder>" "<start of name>" "<ending>"
+# Sets FOUND to the single matching file and FOUND_COUNT to how many matched.
+FOUND=""; FOUND_COUNT=0
+only_file() {
+  local f=""
+  FOUND=""; FOUND_COUNT=0
+  for f in "$1"/"$2"*"$3"; do
+    case "$f" in *-unmasked-*) continue ;; esac     # never pick an unmasked copy
+    if [ -e "$f" ]; then FOUND="$f"; FOUND_COUNT=$((FOUND_COUNT + 1)); fi
+  done
+  FOUND="${FOUND#./}"
+}
+
+# ---------------------------------------------------------------- configure
+
+# The config file holds two things: the service address and your key.
+# It lives outside your working folder and only you can read it.
+CONFIG_FILE="${PLUMB_CONFIG:-$HOME/.plumb/config}"
+CFG_ADDRESS=""; CFG_KEY=""; CFG_FROM=""
+CFG_ECHO=0     # 1 when nothing is set up, so sample values are shown
+
+# load_config  -> fills CFG_ADDRESS and CFG_KEY. The environment variables
+# PLUMB_ADDRESS and PLUMB_API_KEY, when set, win over the file.
+load_config() {
+  local line="" k="" v=""
+  CFG_ADDRESS=""; CFG_KEY=""; CFG_FROM=""
+  if [ -f "$CONFIG_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in ""|\#*) continue ;; esac
+      k="${line%%=*}"; v="${line#*=}"
+      case "$k" in
+        address) CFG_ADDRESS="$v" ;;
+        key)     CFG_KEY="$v" ;;
+      esac
+    done < "$CONFIG_FILE"
+    CFG_FROM="$CONFIG_FILE"
+  fi
+  if [ -n "${PLUMB_ADDRESS:-}" ]; then CFG_ADDRESS="$PLUMB_ADDRESS"; CFG_FROM="environment"; fi
+  if [ -n "${PLUMB_API_KEY:-}" ]; then CFG_KEY="$PLUMB_API_KEY"; CFG_FROM="environment"; fi
+}
+
+# need_config "<command>"  -> stops unless an address and a key are set
+need_config() {
+  load_config
+  CFG_ECHO=0
+  if [ -z "$CFG_ADDRESS" ] || [ -z "$CFG_KEY" ]; then
+    # Echo build: the online commands only show what they would do, so they
+    # run without a real set-up. The real build stops here and asks for
+    # '${PROG} configure'.
+    CFG_ADDRESS="https://api.plumb.example"; CFG_KEY="sample-key-0000"; CFG_ECHO=1
+    printf '\n%s%s Echo build: %s is not set up (no %s configure), so a sample address and key are shown.%s\n' "$GOLD" "$WARN_MARK" "$PROG" "$PROG" "$R" >&2
+  fi
+}
+
+# hidden_key "<key>"  -> the key with all but its last four characters hidden
+hidden_key() {
+  local n=${#1}
+  if [ "$n" -le 4 ]; then printf '****'; else printf '****%s' "${1:$((n - 4))}"; fi
+}
+
+host_of() {   # host_of "<https address>"
+  local h="${1#https://}"
+  h="${h%%/*}"; h="${h%%\?*}"
+  printf '%s' "$h"
+}
+
+cmd_configure() {
+  local address="" key="" show=0 remove=0 cfg_dir="" added_https=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --address)    need_value "$1" $# configure; address="$2"; shift 2 ;;
+      --address=*)  address="${1#*=}"; shift ;;
+      --show)       show=1; shift ;;
+      --remove)     remove=1; shift ;;
+      -y|--yes)     ASSUME_YES=1; shift ;;
+      -h|--help)    usage_configure; exit "$EXIT_OK" ;;
+      --key|--key=*) die_usage "The key is never given on the command line, where it would stay in your shell history. Run '${PROG} configure' and type it when asked." configure ;;
+      *)            die_usage "configure does not know the option '$1'." configure ;;
+    esac
+  done
+
+  if [ "$show" -eq 1 ]; then
+    load_config
+    banner "Configuration"
+    if [ -z "$CFG_ADDRESS" ] && [ -z "$CFG_KEY" ]; then
+      info "Not set up yet."
+      next "${PROG} configure"
+      return 0
+    fi
+    kv "Address" "${CFG_ADDRESS:-not set}"
+    if [ -n "$CFG_KEY" ]; then kv "Key" "$(hidden_key "$CFG_KEY")"; else kv "Key" "not set"; fi
+    kv "Read from" "$CFG_FROM"
+    printf '\n'
+    return 0
+  fi
+
+  if [ "$remove" -eq 1 ]; then
+    banner "Configuration"
+    if [ ! -f "$CONFIG_FILE" ]; then info "There is no config file to remove."; printf '\n'; return 0; fi
+    if confirm "Remove ${CONFIG_FILE}?"; then
+      : > "$CONFIG_FILE" && rm -f "$CONFIG_FILE"
+      okline "Removed. Your key is no longer on this machine."
+    else
+      info "Nothing was changed."
+    fi
+    printf '\n'
+    return 0
+  fi
+
+  banner "Configure"
+  info "You need two things from the message we sent you: the address and your key."
+  info "They are saved in ${CONFIG_FILE}, readable only by you."
+  printf '\n'
+
+  if [ -f "$CONFIG_FILE" ]; then
+    if ! confirm "A configuration already exists. Replace it?"; then
+      printf '\n'; info "Nothing was changed."; printf '\n'
+      return 0
+    fi
+    printf '\n'
+  fi
+
+  if [ -z "$address" ]; then
+    [ -t 0 ] || die_usage "Give the address with --address when there is no terminal to ask in." configure
+    printf '  %sAddress%s (https:// is added if you leave it out): ' "$B" "$R"
+    read -r address
+  fi
+  # https:// is added when the address has no prefix. http:// is refused,
+  # because the key must never travel unencrypted.
+  case "$address" in
+    "")          die_usage "The address is empty." configure ;;
+    *[[:space:]]*) die_usage "The address must not contain spaces." configure ;;
+    https://?*)  ;;
+    http://*)    die_usage "The address must use https://, not http://. Your key must never travel unencrypted." configure ;;
+    *://*)       die_usage "The address must start with https://" configure ;;
+    *)           address="https://${address}"; added_https=1 ;;
+  esac
+
+  # The key is typed without being shown, or piped in when there is no terminal.
+  if [ -t 0 ]; then
+    printf '  %sKey%s (not shown as you type): ' "$B" "$R"
+    read -r -s key
+    printf '\n'
+  else
+    read -r key || true
+  fi
+  case "$key" in
+    *[[:space:]]*) die_usage "The key must not contain spaces." configure ;;
+  esac
+  [ "${#key}" -ge 8 ] || die_usage "That key looks too short. Copy it again from the message we sent you." configure
+
+  cfg_dir="${CONFIG_FILE%/*}"
+  [ "$cfg_dir" = "$CONFIG_FILE" ] && cfg_dir="."
+  mkdir -p "$cfg_dir" 2>/dev/null || die_fail "Cannot create the folder '$cfg_dir'."
+  chmod 700 "$cfg_dir" 2>/dev/null || true
+  ( umask 077; printf '# plumb configuration. Keep this file private.\naddress=%s\nkey=%s\n' "$address" "$key" > "$CONFIG_FILE" ) \
+    || die_fail "Cannot write '$CONFIG_FILE'."
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+
+  printf '\n'
+  step "Saving ${CONFIG_FILE}" 5 "only you can read it"
+  step "Checking the address and key" 10 "would ask the service; echo build accepts any"
+  printf '\n'; rule
+  okline "Set up."
+  if [ "$added_https" -eq 1 ]; then kv "Address" "$address  ${DIM}(https:// was added)${R}"; else kv "Address" "$address"; fi
+  kv "Key" "$(hidden_key "$key")"
+  next "${PROG} collect"
+}
+
+# ---------------------------------------------------------------- collect
+
+# collect is REAL in this build. It runs kubectl, read-only, and writes three
+# files. Every other command in this script still only prints what it would do.
+#
+# What it reads, with read-only kubectl commands only (get, api-versions,
+# auth can-i, config view):
+#   the cluster version and served API versions; nodes; deployments,
+#   statefulsets, daemonsets and cronjobs; pods (owner and state only);
+#   disruption budgets; custom resource definitions; admission webhooks;
+#   aggregated API services; storage classes; control plane pods.
+# What it never reads: Secrets, ConfigMaps, environment variables, logs.
+#
+# One thing to know: to learn which API version a workload was applied with,
+# kubectl hands over the "last applied" note that sits on each object. That
+# note can contain a whole manifest. It is passed straight into a filter that
+# keeps only the API version and throws the rest away. It is never written
+# to disk and never appears in any of the three files.
+
+KARGS=()                 # --context / --kubeconfig, passed to every kubectl call
+K_TIMEOUT="--request-timeout=30s"
+
+kc() { kubectl ${KARGS[@]+"${KARGS[@]}"} "$K_TIMEOUT" "$@"; }
+
+WORK=""                  # temporary folder for rows; removed when plumb exits
+KEEP_WORK=0
+cleanup_work() {
+  if [ -n "$WORK" ] && [ -d "$WORK" ] && [ "$KEEP_WORK" -eq 0 ]; then rm -rf "$WORK"; fi
+}
+
+# say_start "<label>" / say_done "<label>" "<result>" / say_skip "<label>" "<why>"
+say_start() {
+  if [ "$IS_TTY" -eq 1 ]; then printf '  %s%s%s %s' "$BLUE" "$DOT" "$R" "$1"; fi
+}
+say_done() {
+  if [ "$IS_TTY" -eq 1 ]; then printf '\r\033[K'; fi
+  printf '  %s%s%s %s  %s%s%s\n' "$GREEN" "$OK_MARK" "$R" "$1" "$DIM" "$2" "$R"
+}
+say_skip() {
+  if [ "$IS_TTY" -eq 1 ]; then printf '\r\033[K'; fi
+  printf '  %s%s%s %s  %s%s%s\n' "$GOLD" "$WARN_MARK" "$R" "$1" "$DIM" "not collected: $2" "$R"
+}
+
+count_rows() { awk 'END { print NR + 0 }' "$1" 2>/dev/null || printf '0'; }
+
+# fetch "<label>" "<row file>" "<filter awk program>" <kubectl get arguments...>
+# Runs one read-only kubectl call, filters its rows, and reports the count.
+# A call that is refused or fails is noted and collection carries on.
+WKIND=""
+fetch() {
+  local label="$1" out="$2" prog="$3" err="" n=0 rc=0
+  shift 3
+  say_start "$label"
+  : >> "$out"
+  kc "$@" 2>"$WORK/err" | LC_ALL=C awk -F '\t' -v KIND="$WKIND" "$prog" >> "$out"
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" -ne 0 ]; then
+    err="$(head -n 1 "$WORK/err" | cut -c 1-110)"
+    printf 'X\t%s\t%s\n' "$label" "$err" >> "$WORK/notes"
+    say_skip "$label" "$err"
+    return 0
+  fi
+  n="$(count_rows "$out")"
+  say_done "$label" "$n found"
+}
+
+# The program that turns rows into YAML. With mask=1 it replaces names with
+# placeholders and writes the reference file; with mask=0 it writes them as is.
+read -r -d '' PLUMB_AWK <<'AWK' || true
+function q(s,   out, i) {
+  out = ""
+  while ((i = match(s, /[\\"]/)) > 0) { out = out substr(s, 1, i - 1) "\\" substr(s, i, 1); s = substr(s, i + 1) }
+  return "\"" out s "\""
+}
+function ph(cat, real,   k) {
+  if (real == "") return ""
+  k = cat SUBSEP real
+  if (!(k in map)) { cnt[cat]++; map[k] = sprintf("%s-%04d", cat, cnt[cat]); nmap++; okey[nmap] = map[k]; oval[nmap] = real }
+  return map[k]
+}
+function keep(n,   i, p) {
+  for (i = 1; i <= nallow; i++) {
+    p = allow[i]
+    if (substr(p, length(p)) == "*") { if (index(n, substr(p, 1, length(p) - 1)) == 1) return 1 }
+    else if (n == p) return 1
+  }
+  return 0
+}
+function mk(cat, n) { if (!mask || n == "") return n; if (keep(n)) return n; return ph(cat, n) }
+function mns(n) {
+  if (!mask || n == "") return n
+  if (n == "default" || n == "kube-system" || n == "kube-public" || n == "kube-node-lease" || keep(n)) return n
+  return ph("namespace", n)
+}
+function pubgroup(g,   i, s) {
+  if (g == "" || index(g, ".") == 0) return 1
+  for (i = 1; i <= nsuf; i++) {
+    s = suf[i]
+    if (g == s) return 1
+    if (length(g) > length(s) && substr(g, length(g) - length(s)) == "." s) return 1
+  }
+  return 0
+}
+function plaintag(t) { return (t ~ /^v?[0-9]+(\.[0-9]+)*$/) }
+function mimg(img,   at, reg, rest, tag, n, parts, base, c, i, pubreg, known) {
+  if (img == "") return ""
+  at = index(img, "@"); if (at > 0) img = substr(img, 1, at - 1)        # digests are never kept
+  n = split(img, parts, "/")
+  reg = ""; rest = img
+  if (n > 1 && (index(parts[1], ".") > 0 || index(parts[1], ":") > 0 || parts[1] == "localhost")) {
+    reg = parts[1]; rest = substr(img, length(reg) + 2)
+  }
+  tag = ""; base = rest
+  c = 0; for (i = length(rest); i > 0; i--) { if (substr(rest, i, 1) == ":") { c = i; break } if (substr(rest, i, 1) == "/") break }
+  if (c > 0) { tag = substr(rest, c + 1); base = substr(rest, 1, c - 1) }
+  if (!mask) return (reg == "" ? "" : reg "/") base (tag == "" ? "" : ":" tag)
+  pubreg = (reg == "")
+  for (i = 1; i <= npubreg; i++) if (reg == pubregs[i]) pubreg = 1
+  n = split(base, parts, "/")
+  if (pubreg) {
+    # A public registry can still hold a company's own images. The image is
+    # kept only when it is a known public project; its tag is then public too.
+    if (reg == "registry.k8s.io" || reg == "k8s.gcr.io" || keep(parts[n]) || keep(parts[1])) known = 1
+    else { known = 0; base = ph("image", base) }
+  } else {
+    known = 0
+    if (keep(parts[n])) { base = (n > 1 ? ph("path", substr(base, 1, length(base) - length(parts[n]) - 1)) "/" : "") parts[n] }
+    else base = ph("image", base)
+    reg = ph("registry", reg)
+  }
+  if (tag != "" && !known && !plaintag(tag)) tag = ph("tag", tag)
+  return (reg == "" ? "" : reg "/") base (tag == "" ? "" : ":" tag)
+}
+function mimgs(list,   n, a, i, out) {
+  n = split(list, a, " "); out = ""
+  for (i = 1; i <= n; i++) out = out (i > 1 ? " " : "") mimg(a[i])
+  return out
+}
+function mchart(c,   name) {
+  if (!mask || c == "") return c
+  name = c; sub(/-v?[0-9][0-9A-Za-z.+-]*$/, "", name)
+  if (keep(name)) return c
+  return ph("chart", c)
+}
+function mnslist(list,   n, a, i, out) {
+  n = split(list, a, " "); out = ""
+  for (i = 1; i <= n; i++) out = out (i > 1 ? " " : "") mns(a[i])
+  return out
+}
+function mklist(cat, list,   n, a, i, out) {
+  n = split(list, a, " "); out = ""
+  for (i = 1; i <= n; i++) out = out (i > 1 ? " " : "") mk(cat, a[i])
+  return out
+}
+function head(name) { if (name != last) { print name ":"; last = name } }
+BEGIN {
+  FS = "\t"
+  nallow = split(ALLOW, allow, " "); nsuf = split(SUFFIX, suf, " "); npubreg = split(PUBREG, pubregs, " ")
+  print "# " (mask ? "Plumb masked file. Names are replaced by placeholders. This is the only file you send." : "Plumb unmasked copy. It holds real names. Keep it; do not send it.")
+  print "plumb:"
+  print "  kind: " q(mask ? "masked" : "unmasked")
+  if (mask) print "  marker: " q("PLUMB-MASKED-FILE")
+  print "  run_id: " q(RUNID)
+  print "  format: " q("1")
+  print "  script_version: " q(SCRIPT)
+  print "  collected_at: " q(WHEN)
+}
+$1 == "C" { head("cluster"); v = $3; if ($2 == "context") v = mk("context", $3); if ($2 == "server") v = mk("server", $3); print "  " $2 ": " q(v); next }
+$1 == "A" { head("api_versions"); g = $2; ver = ""; if (index(g, "/") > 0) { ver = substr(g, index(g, "/")); g = substr(g, 1, index(g, "/") - 1) } else { ver = g; g = "" }
+            if (mask && !pubgroup(g)) g = ph("apigroup", g); print "  - " q(g ver); next }
+$1 == "N" { head("nodes"); print "  - name: " q(mask ? ph("node", $2) : $2)
+            print "    kubelet: " q($3); print "    os_image: " q($4); print "    kernel: " q($5); print "    runtime: " q($6)
+            print "    arch: " q($7); print "    ready: " q($8); print "    unschedulable: " q($9 == "" ? "false" : $9); print "    cgroup: " q("unknown"); print "    role: " q($10); next }
+$1 == "O" { wk = $2 SUBSEP $3 SUBSEP $4; wnodes[wk] = wnodes[wk] (wnodes[wk] == "" ? "" : " ") (mask ? ph("node", $5) : $5); next }
+$1 == "W" { head("workloads"); print "  - kind: " q($2); print "    namespace: " q(mns($3)); print "    name: " q(mk("workload", $4))
+            print "    served_api: " q($5); print "    applied_api: " q($11); print "    replicas: " q($6)
+            print "    images: " q(mimgs($7)); print "    chart: " q(mchart($8)); print "    app_name: " q(mk("workload", $9)); print "    app_version: " q($10); print "    nodes: " q(wnodes[$2 SUBSEP $3 SUBSEP $4]); next }
+$1 == "P" { head("unmanaged_pods"); print "  - namespace: " q(mns($2)); print "    name: " q(mk("pod", $3)); print "    node: " q(mask ? ph("node", $4) : $4); next }
+$1 == "Y" { head("health"); print "  " $2 ": " q($3); next }
+$1 == "B" { head("disruption_budgets"); print "  - namespace: " q(mns($2)); print "    name: " q(mk("pdb", $3))
+            print "    min_available: " q($4); print "    max_unavailable: " q($5); print "    disruptions_allowed: " q($6); print "    expected_pods: " q($7); next }
+$1 == "R" { head("custom_resources"); pg = pubgroup($3)
+            print "  - name: " q((mask && !pg) ? ph("crd", $2) : $2); print "    group: " q((mask && !pg) ? ph("apigroup", $3) : $3)
+            print "    stored_versions: " q($4); print "    versions: " q($5); print "    served: " q($6); next }
+$1 == "H" { head("admission_webhooks"); print "  - type: " q($2); print "    config: " q(mk("webhook", $3))
+            print "    failure_policies: " q($4); print "    service_namespaces: " q(mnslist($5)); print "    services: " q(mklist("service", $6)); next }
+$1 == "S" { head("aggregated_apis"); g = $2; sub(/^[^.]*\./, "", g)
+            print "  - name: " q((mask && !pubgroup(g)) ? ph("apiservice", $2) : $2); print "    available: " q($3)
+            print "    service_namespace: " q(mns($4)); print "    service: " q(mk("service", $5)); next }
+$1 == "T" { head("storage_classes"); print "  - name: " q(mk("storageclass", $2)); print "    provisioner: " q($3); next }
+$1 == "K" { head("control_plane"); print "  - component: " q($2); print "    image: " q(mimg($3)); print "    flags: " q($4); print "    feature_gates: " q($5); next }
+$1 == "X" { head("not_collected"); print "  - what: " q($2); print "    why: " q(mask ? ph("note", $3) : $3); next }
+END {
+  if (mask && REF != "") {
+    print "# Plumb reference file. It maps each placeholder to the real name. Keep it; never send it." > REF
+    print "plumb:" > REF
+    print "  kind: " q("reference") > REF
+    print "  run_id: " q(RUNID) > REF
+    print "  label: " q(LABEL) > REF
+    print "  collected_at: " q(WHEN) > REF
+    print "names:" > REF
+    for (i = 1; i <= nmap; i++) print "  " q(okey[i]) ": " q(oval[i]) > REF
+    close(REF)
+    printf "%d", nmap > COUNT
+    close(COUNT)
+  }
+}
+AWK
+
+# The program that puts real names back. It is used by "collect --verify" and
+# by "unmask". TYPE says how a real name must be written in the output:
+#   yaml  inside a quoted value: backslash and double quote are escaped
+#   html  as page text: & < > " and ' become entities
+#   csv   inside a field: a double quote is doubled
+# With HEADER=1 the first lines of a masked Plumb file are rewritten so that
+# the result is the unmasked copy. Counts are written to the file named STATS.
+read -r -d '' PLUMB_UNMASK_AWK <<'AWK' || true
+function unesc(s,   out, i) {
+  out = ""
+  while ((i = index(s, "\\")) > 0) { out = out substr(s, 1, i - 1) substr(s, i + 1, 1); s = substr(s, i + 2) }
+  return out s
+}
+function esc_html(s,   out, i, c) {
+  out = ""
+  while ((i = match(s, /[&<>"']/)) > 0) {
+    c = substr(s, i, 1)
+    out = out substr(s, 1, i - 1) (c == "&" ? "&amp;" : c == "<" ? "&lt;" : c == ">" ? "&gt;" : c == "\"" ? "&quot;" : "&#39;")
+    s = substr(s, i + 1)
+  }
+  return out s
+}
+function esc_csv(s,   out, i) {
+  out = ""
+  while ((i = index(s, "\"")) > 0) { out = out substr(s, 1, i) "\""; s = substr(s, i + 1) }
+  return out s
+}
+FNR == NR {
+  if ($0 ~ /^  "[a-z]+-[0-9]+": "/) {
+    k = $0; sub(/^  "/, "", k); sub(/": ".*$/, "", k)
+    v = $0; sub(/^  "[a-z]+-[0-9]+": "/, "", v); sub(/"$/, "", v)
+    if (TYPE == "html") v = esc_html(unesc(v)); else if (TYPE == "csv") v = esc_csv(unesc(v))
+    real[k] = v; known++
+  }
+  next
+}
+HEADER == 1 && FNR <= 4 {
+  if (FNR == 1 && $0 ~ /^# Plumb masked file/) { print "# Plumb unmasked copy. It holds real names. Keep it; do not send it."; next }
+  if ($0 == "  kind: \"masked\"") { print "  kind: \"unmasked\""; next }
+  if ($0 ~ /^  marker: /) next
+}
+{
+  line = $0; out = ""
+  while (match(line, /[a-z]+-[0-9]+/)) {
+    tok = substr(line, RSTART, RLENGTH)
+    if (tok in real) { out = out substr(line, 1, RSTART - 1) real[tok]; done++; if (!(tok in seen)) { seen[tok] = 1; distinct++ } }
+    else {
+      out = out substr(line, 1, RSTART - 1) tok
+      if (tok ~ /^(node|namespace|workload|registry|image|tag|crd|webhook|service|chart|pod|pdb|storageclass|apiservice|apigroup|context|server|path|note)-[0-9][0-9][0-9][0-9]$/) { left++; if (leftlist == "" ) leftlist = tok; else if (left <= 5) leftlist = leftlist " " tok }
+    }
+    line = substr(line, RSTART + RLENGTH)
+  }
+  line = out line
+  # A Plumb report says on its <html> tag whether its names are masked. The
+  # unmasked copy must say so, to show its "real names" banner. Only that
+  # one tag is changed: the same words in the style sheet stay as they are.
+  if (TYPE == "html" && flipped == 0 && line ~ /^<html[ >]/) {
+    was = "data-plumb-names=\"masked\""
+    at = index(line, was)
+    if (at > 0) { line = substr(line, 1, at - 1) "data-plumb-names=\"unmasked\"" substr(line, at + length(was)); flipped = 1 }
+  }
+  print line
+}
+END { if (STATS != "") { printf "%d\t%d\t%d\t%d\t%s\n", known, done, distinct, left, leftlist > STATS; close(STATS) } }
+AWK
+
+# Names that are public and safe to keep. A trailing * means "starts with".
+ALLOW_NAMES="coredns kube-proxy kube-dns kube-apiserver* kube-controller-manager* kube-scheduler* etcd* kube-flannel* flannel* \
+cert-manager* ingress-nginx* nginx-ingress* calico* tigera* cilium* hubble* canal* weave* antrea* metallb* traefik* \
+metrics-server* longhorn* local-path* rook-* csi-* snapshot-controller* nfs-* openebs* \
+prometheus* alertmanager* grafana* kube-state-metrics* node-exporter* loki* promtail* tempo* mimir* alloy* fluent* otel* opentelemetry* jaeger* \
+argocd* argo-* flux* helm-* external-dns* external-secrets* sealed-secrets* velero* kyverno* gatekeeper* keda* istio* istiod* linkerd* \
+rancher* cattle* fleet* rke2* k3s* harbor* vault* cluster-autoscaler* descheduler* reloader* kured* node-problem-detector* \
+library jetstack longhornio bitnami* prom kubernetesui argoproj fluxcd kedacore coredns postgres* redis* nginx* busybox alpine pause* envoy* \
+kube-system kube-public kube-node-lease default monitoring logging observability istio-system cattle-system longhorn-system calico-system tigera-operator \
+cert-manager ingress-nginx metallb-system argocd flux-system kyverno gatekeeper-system keda velero external-secrets local-path-storage \
+standard gp2 gp3 local-path longhorn nfs-client"
+PUBLIC_SUFFIXES="k8s.io kubernetes.io x-k8s.io cert-manager.io cilium.io projectcalico.org tigera.io longhorn.io coreos.com istio.io \
+argoproj.io fluxcd.io cattle.io traefik.io containo.us metallb.io external-secrets.io velero.io kyverno.io gatekeeper.sh keda.sh \
+crossplane.io openebs.io rook.io elastic.co jaegertracing.io opentelemetry.io knative.dev linkerd.io kubevirt.io bitnami.com grafana.com \
+victoriametrics.com hashicorp.com aquasecurity.github.io"
+PUBLIC_REGISTRIES="registry.k8s.io k8s.gcr.io docker.io index.docker.io quay.io ghcr.io gcr.io mcr.microsoft.com public.ecr.aws registry.gitlab.com docker.elastic.co"
+
+cmd_collect() {
+  local context="" kubeconfig="" dir="." verify=0 force=0 label="" run_id="" debug=0
+  local ctx="" server="" version="" platform="" can="" missing="" rows="" names=0 when="" n=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --context)     need_value "$1" $# collect; context="$2"; shift 2 ;;
+      --context=*)   context="${1#*=}"; shift ;;
+      --kubeconfig)  need_value "$1" $# collect; kubeconfig="$2"; shift 2 ;;
+      --kubeconfig=*) kubeconfig="${1#*=}"; shift ;;
+      -d|--dir)      need_value "$1" $# collect; dir="$2"; shift 2 ;;
+      --dir=*)       dir="${1#*=}"; shift ;;
+      --label)       need_value "$1" $# collect; label="$2"; shift 2 ;;
+      --label=*)     label="${1#*=}"; shift ;;
+      --verify)      verify=1; shift ;;
+      --debug)       debug=1; shift ;;
+      -v|--verbose)  VERBOSE=1; shift ;;
+      -f|--force)    force=1; shift ;;
+      -y|--yes)      ASSUME_YES=1; shift ;;
+      -h|--help)     usage_collect; exit "$EXIT_OK" ;;
+      *)             die_usage "collect does not know the option '$1'." collect ;;
+    esac
+  done
+
+  dir="${dir%/}"; [ -n "$dir" ] || dir="/"
+  [ -d "$dir" ] || die_fail "The folder '$dir' does not exist."
+  if [ -n "$label" ]; then
+    case "$label" in
+      *[!A-Za-z0-9._-]*) die_usage "The label may use letters, digits, dot, dash and underscore only." collect ;;
+    esac
+    [ "${#label}" -le 40 ] || die_usage "The label may be at most 40 characters." collect
+  fi
+  command -v kubectl >/dev/null 2>&1 || die_fail "kubectl was not found. plumb collect needs the kubectl you already use for this cluster."
+  command -v awk >/dev/null 2>&1 || die_fail "awk was not found."
+  [ -n "$context" ]    && KARGS[${#KARGS[@]}]="--context=$context"
+  [ -n "$kubeconfig" ] && KARGS[${#KARGS[@]}]="--kubeconfig=$kubeconfig"
+
+  run_id="$(new_run_id)"
+  F_MASKED="UPLOAD-masked-${run_id}.yaml"
+  F_REFERENCE="KEEP-reference-${run_id}.yaml"
+  F_UNMASKED="KEEP-unmasked-${run_id}.yaml"
+  keep_existing "$dir/$F_UNMASKED" "$force"
+  keep_existing "$dir/$F_REFERENCE" "$force"
+  keep_existing "$dir/$F_MASKED" "$force"
+
+  printf '\n%s%s%s %s%s%s  %s%s %s%s\n' "$B" "$BLUE" "$PROG" "$R" "$DIM" "$VERSION" "$DOT" "$R" "$DIM" "$TAGLINE$R"
+  rule
+  printf '%sCollect%s\n' "$B" "$R"
+  printf '%s%s This command is real: it reads your cluster, read-only, and writes three files.%s\n\n' "$GOLD" "$WARN_MARK" "$R"
+  about
+
+  section "Cluster"
+  ctx="$(kc config current-context 2>/dev/null || true)"
+  [ -n "$context" ] && ctx="$context"
+  [ -n "$ctx" ] || die_fail "kubectl has no current context. Point kubectl at a cluster first, or use --context."
+  server="$(kc config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)"
+  if ! kc get --raw /version > /dev/null 2>"${TMPDIR:-/tmp}/plumb-err.$$"; then
+    printf '  %s%s Cannot reach the cluster with this context.%s\n' "$RED" "$ERR_MARK" "$R" >&2
+    head -n 2 "${TMPDIR:-/tmp}/plumb-err.$$" | sed 's/^/    /' >&2
+    rm -f "${TMPDIR:-/tmp}/plumb-err.$$"
+    exit "$EXIT_FAIL"
+  fi
+  rm -f "${TMPDIR:-/tmp}/plumb-err.$$"
+  version="$(kc get --raw /version 2>/dev/null | sed -n 's/.*"gitVersion": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  platform="$(kc get --raw /version 2>/dev/null | sed -n 's/.*"platform": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  kv "Context" "$ctx"
+  kv "API server" "${server:-unknown}"
+  kv "Version" "${version:-unknown}"
+  printf '\n'
+  warn "Make sure this is a cluster you are allowed to read."
+  if ! confirm "Read this cluster?"; then
+    printf '\n'; info "Nothing was read."; printf '\n'
+    exit "$EXIT_OK"
+  fi
+
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/plumb.XXXXXX")" || die_fail "Cannot create a temporary folder."
+  KEEP_WORK="$debug"
+  trap 'cleanup_work; show_cursor' EXIT
+  : > "$WORK/notes"
+  when="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+
+  section "This run"
+  kv "Run ID" "$run_id"
+  if [ -n "$label" ]; then
+    kv "Label" "$label  ${DIM}(saved only in the files you keep)${R}"
+  fi
+
+  section "Permissions"
+  for can in nodes deployments.apps pods poddisruptionbudgets.policy customresourcedefinitions.apiextensions.k8s.io validatingwebhookconfigurations.admissionregistration.k8s.io; do
+    if [ "$(kc auth can-i list "$can" --all-namespaces 2>/dev/null || true)" != "yes" ]; then missing="$missing ${can%%.*}"; fi
+  done
+  if [ -z "$missing" ]; then
+    okline "Read access to nodes, workloads, pods, disruption budgets, CRDs and webhooks"
+  else
+    warn "No read access to:${missing}. Those parts will be marked not collected."
+  fi
+
+  section "Reading (read-only)"
+  {
+    printf 'C\tversion\t%s\n' "$version"
+    printf 'C\tplatform\t%s\n' "$platform"
+    printf 'C\tcontext\t%s\n' "$ctx"
+    printf 'C\tserver\t%s\n' "$server"
+  } > "$WORK/1-cluster"
+
+  say_start "Served API versions"
+  kc api-versions 2>"$WORK/err" | LC_ALL=C awk 'NF { print "A\t" $1 }' > "$WORK/2-api"
+  if [ "${PIPESTATUS[0]}" -ne 0 ]; then say_skip "Served API versions" "$(head -n 1 "$WORK/err" | cut -c 1-110)"; printf 'X\tServed API versions\t%s\n' "$(head -n 1 "$WORK/err" | cut -c 1-110)" >> "$WORK/notes"
+  else say_done "Served API versions" "$(count_rows "$WORK/2-api") found"; fi
+
+  # The node's labels are read only to tell a control plane node from a
+  # worker. The labels themselves are not written to any file.
+  fetch "Nodes" "$WORK/3-nodes" 'BEGIN { OFS = "\t" } $1 == "@@N" { role = "worker"
+        if (index($0, "node-role.kubernetes.io/control-plane") > 0 || index($0, "node-role.kubernetes.io/master") > 0) role = "control-plane"
+        print "N", $2, $3, $4, $5, $6, $7, $8, $9, role }' \
+    get nodes -o jsonpath='{range .items[*]}@@N{"\t"}{.metadata.name}{"\t"}{.status.nodeInfo.kubeletVersion}{"\t"}{.status.nodeInfo.osImage}{"\t"}{.status.nodeInfo.kernelVersion}{"\t"}{.status.nodeInfo.containerRuntimeVersion}{"\t"}{.status.nodeInfo.architecture}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\t"}{.spec.unschedulable}{"\t"}{.metadata.labels}{"\n"}{end}'
+
+  # Workloads. The last field is the "last applied" note; the filter keeps only
+  # its API version and drops the rest before anything is written.
+  rows='BEGIN { OFS = "\t" } $1 == "@@W" { a = ""; if (match($0, /"apiVersion":"[^"]*"/)) { a = substr($0, RSTART + 14, RLENGTH - 15) } print "W", KIND, $2, $3, $4, $5, $6, $7, $8, $9, a }'
+  for can in Deployment:deployments.apps StatefulSet:statefulsets.apps DaemonSet:daemonsets.apps; do
+    WKIND="${can%%:*}"
+    fetch "${can%%:*}s" "$WORK/4-work-${can%%:*}" "$rows" \
+      get "${can##*:}" --all-namespaces -o jsonpath='{range .items[*]}@@W{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.apiVersion}{"\t"}{.spec.replicas}{"\t"}{.spec.template.spec.containers[*].image}{"\t"}{.metadata.labels.helm\.sh/chart}{"\t"}{.metadata.labels.app\.kubernetes\.io/name}{"\t"}{.metadata.labels.app\.kubernetes\.io/version}{"\t"}{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}{"\n"}{end}'
+  done
+  WKIND="CronJob"
+  fetch "CronJobs" "$WORK/4-work-CronJob" "$rows" \
+    get cronjobs.batch --all-namespaces -o jsonpath='{range .items[*]}@@W{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.apiVersion}{"\t"}{"\t"}{.spec.jobTemplate.spec.template.spec.containers[*].image}{"\t"}{.metadata.labels.helm\.sh/chart}{"\t"}{.metadata.labels.app\.kubernetes\.io/name}{"\t"}{.metadata.labels.app\.kubernetes\.io/version}{"\t"}{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}{"\n"}{end}'
+
+  # Pods: only who owns each pod and whether it is running. Pods with no owner
+  # are kept as "unmanaged"; the rest are only counted.
+  say_start "Pods"
+  kc get pods --all-namespaces -o jsonpath='{range .items[*]}@@P{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.metadata.ownerReferences[0].kind}{"\t"}{.spec.nodeName}{"\t"}{.status.phase}{"\t"}{.metadata.ownerReferences[0].name}{"\n"}{end}' 2>"$WORK/err" \
+     | LC_ALL=C awk -F '\t' -v out="$WORK/5-pods" -v health="$WORK/6-health" -v owners="$WORK/3-owners" 'BEGIN { OFS = "\t" }
+         $1 == "@@P" { total++; if ($4 == "") print "P", $2, $3, $5 > out
+                       if ($2 == "kube-system" && $6 != "Running" && $6 != "Succeeded") bad++
+                       # A pod of a Deployment is owned by a ReplicaSet named <deployment>-<hash>.
+                       k = $4; o = $7
+                       if (k == "ReplicaSet") { k = "Deployment"; sub(/-[^-]+$/, "", o) }
+                       if ((k == "Deployment" || k == "StatefulSet" || k == "DaemonSet") && o != "" && $5 != "" && !((k, $2, o, $5) in had)) {
+                         had[k, $2, o, $5] = 1; print "O", k, $2, o, $5 > owners } }
+         END { print "Y", "pods_total", total + 0 > health; print "Y", "kube_system_pods_not_running", bad + 0 > health }'
+  n=${PIPESTATUS[0]}
+  : >> "$WORK/5-pods"; : >> "$WORK/6-health"; : >> "$WORK/3-owners"
+  if [ "$n" -ne 0 ]; then say_skip "Pods" "$(head -n 1 "$WORK/err" | cut -c 1-110)"; printf 'X\tPods\t%s\n' "$(head -n 1 "$WORK/err" | cut -c 1-110)" >> "$WORK/notes"
+  else say_done "Pods" "$(awk -F '\t' '$2 == "pods_total" { print $3 }' "$WORK/6-health") seen, $(count_rows "$WORK/5-pods") without an owner"; fi
+  awk -F '\t' 'BEGIN { OFS = "\t" } $8 != "True" { n++ } END { print "Y", "nodes_not_ready", n + 0 }' "$WORK/3-nodes" >> "$WORK/6-health" 2>/dev/null || true
+
+  fetch "Disruption budgets" "$WORK/7-pdb" 'BEGIN { OFS = "\t" } $1 == "@@B" { $1 = "B"; print }' \
+    get poddisruptionbudgets.policy --all-namespaces -o jsonpath='{range .items[*]}@@B{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.minAvailable}{"\t"}{.spec.maxUnavailable}{"\t"}{.status.disruptionsAllowed}{"\t"}{.status.expectedPods}{"\n"}{end}'
+  fetch "Custom resource definitions" "$WORK/8-crd" 'BEGIN { OFS = "\t" } $1 == "@@R" { $1 = "R"; print }' \
+    get customresourcedefinitions.apiextensions.k8s.io -o jsonpath='{range .items[*]}@@R{"\t"}{.metadata.name}{"\t"}{.spec.group}{"\t"}{.status.storedVersions[*]}{"\t"}{.spec.versions[*].name}{"\t"}{.spec.versions[*].served}{"\n"}{end}'
+  fetch "Validating webhooks" "$WORK/9-hook-v" 'BEGIN { OFS = "\t" } $1 == "@@H" { print "H", "validating", $2, $3, $4, $5 }' \
+    get validatingwebhookconfigurations.admissionregistration.k8s.io -o jsonpath='{range .items[*]}@@H{"\t"}{.metadata.name}{"\t"}{.webhooks[*].failurePolicy}{"\t"}{.webhooks[*].clientConfig.service.namespace}{"\t"}{.webhooks[*].clientConfig.service.name}{"\n"}{end}'
+  fetch "Mutating webhooks" "$WORK/9-hook-w" 'BEGIN { OFS = "\t" } $1 == "@@H" { print "H", "mutating", $2, $3, $4, $5 }' \
+    get mutatingwebhookconfigurations.admissionregistration.k8s.io -o jsonpath='{range .items[*]}@@H{"\t"}{.metadata.name}{"\t"}{.webhooks[*].failurePolicy}{"\t"}{.webhooks[*].clientConfig.service.namespace}{"\t"}{.webhooks[*].clientConfig.service.name}{"\n"}{end}'
+  fetch "Aggregated APIs" "$WORK/A-apisvc" 'BEGIN { OFS = "\t" } $1 == "@@S" && $4 != "" { $1 = "S"; print }' \
+    get apiservices.apiregistration.k8s.io -o jsonpath='{range .items[*]}@@S{"\t"}{.metadata.name}{"\t"}{.status.conditions[?(@.type=="Available")].status}{"\t"}{.spec.service.namespace}{"\t"}{.spec.service.name}{"\n"}{end}'
+  fetch "Storage classes" "$WORK/B-sc" 'BEGIN { OFS = "\t" } $1 == "@@T" { $1 = "T"; print }' \
+    get storageclasses.storage.k8s.io -o jsonpath='{range .items[*]}@@T{"\t"}{.metadata.name}{"\t"}{.provisioner}{"\n"}{end}'
+  # Control plane pods (visible on kubeadm clusters). Only the names of the
+  # flags are kept, never their values, except the list of feature gates.
+  fetch "Control plane settings" "$WORK/C-cp" 'BEGIN { OFS = "\t" } $1 == "@@K" { n = split($4, a, " "); flags = ""; fg = ""
+        for (i = 1; i <= n; i++) if (substr(a[i], 1, 2) == "--") { name = a[i]; val = ""; e = index(name, "="); if (e > 0) { val = substr(name, e + 1); name = substr(name, 1, e - 1) }
+          if (name == "--feature-gates") fg = val; flags = flags (flags == "" ? "" : " ") name }
+        print "K", $2, $3, flags, fg }' \
+    get pods -n kube-system -l tier=control-plane -o jsonpath='{range .items[*]}@@K{"\t"}{.metadata.labels.component}{"\t"}{.spec.containers[0].image}{"\t"}{.spec.containers[0].command[*]}{"\n"}{end}'
+  info "Not read: Secrets, ConfigMaps, environment variables, logs."
+  info "Not available through kubectl: the cgroup version of each node (marked unknown)."
+
+  cat "$WORK"/1-cluster "$WORK"/2-api "$WORK"/3-nodes "$WORK"/3-owners "$WORK"/4-work-* "$WORK"/5-pods "$WORK"/6-health \
+      "$WORK"/7-pdb "$WORK"/8-crd "$WORK"/9-hook-v "$WORK"/9-hook-w "$WORK"/A-apisvc "$WORK"/B-sc "$WORK"/C-cp "$WORK"/notes \
+      > "$WORK/rows" 2>/dev/null || true
+
+  section "Masking"
+  say_start "Replacing names with placeholders"
+  ( umask 077
+    LC_ALL=C awk -v mask=0 -v RUNID="$run_id" -v SCRIPT="$VERSION" -v WHEN="$when" -v LABEL="$label" \
+        -v ALLOW="$ALLOW_NAMES" -v SUFFIX="$PUBLIC_SUFFIXES" -v PUBREG="$PUBLIC_REGISTRIES" \
+        "$PLUMB_AWK" "$WORK/rows" > "$dir/$F_UNMASKED"
+    LC_ALL=C awk -v mask=1 -v RUNID="$run_id" -v SCRIPT="$VERSION" -v WHEN="$when" -v LABEL="$label" \
+        -v ALLOW="$ALLOW_NAMES" -v SUFFIX="$PUBLIC_SUFFIXES" -v PUBREG="$PUBLIC_REGISTRIES" \
+        -v REF="$dir/$F_REFERENCE" -v COUNT="$WORK/count" \
+        "$PLUMB_AWK" "$WORK/rows" > "$dir/$F_MASKED"
+  ) || die_fail "Could not write the files to '$dir'."
+  [ -f "$dir/$F_REFERENCE" ] || die_fail "The reference file was not written."
+  chmod 600 "$dir/$F_UNMASKED" "$dir/$F_REFERENCE" 2>/dev/null || true
+  names="$(cat "$WORK/count" 2>/dev/null || printf '0')"
+  say_done "Replacing names with placeholders" "$names names masked"
+  info "Kept as they are: public names such as coredns, cert-manager, ingress-nginx."
+
+  section "Writing to ${dir}"
+  okline "$F_UNMASKED  ${DIM}what was collected${R}"
+  okline "$F_REFERENCE  ${DIM}placeholder to real name${R}"
+  okline "$F_MASKED  ${DIM}the only file you send${R}"
+
+  if [ "$verify" -eq 1 ]; then
+    section "Verifying"
+    say_start "Unmasking the masked file and comparing"
+    LC_ALL=C awk -v TYPE=yaml -v HEADER=0 -v STATS="" "$PLUMB_UNMASK_AWK" "$dir/$F_REFERENCE" "$dir/$F_MASKED" | grep -v -e '^# ' -e '^  kind: ' -e '^  marker: ' > "$WORK/roundtrip"
+    grep -v -e '^# ' -e '^  kind: ' "$dir/$F_UNMASKED" > "$WORK/plain"
+    if cmp -s "$WORK/roundtrip" "$WORK/plain"; then
+      say_done "Unmasking the masked file and comparing" "identical to the unmasked copy"
+      info "This shows masking changed names and nothing else."
+    else
+      n="$(diff "$WORK/roundtrip" "$WORK/plain" | grep -c '^[<>]' || true)"
+      say_skip "Unmasking the masked file and comparing" "$n line(s) differ"
+      warn "Masking did not reverse cleanly. Do not upload this file; report this to us."
+    fi
+  fi
+
+  if [ -s "$WORK/notes" ]; then
+    section "Not collected"
+    awk -F '\t' '{ printf "  - %s: %s\n", $2, $3 }' "$WORK/notes"
+  fi
+  if [ "$debug" -eq 1 ]; then
+    section "Debug"
+    info "Raw rows kept in: $WORK"
+    warn "That folder holds real names. Delete it when you are done."
+  fi
+
+  printf '\n'; rule
+  log_event "$dir" "$run_id" collected "$label"
+  okline "Collected. Three files are now in ${dir}"
+  kv "Run ID" "${B}${run_id}${R}  ${DIM}note it in your change ticket${R}"
+  kv "Send" "$F_MASKED"
+  kv "Keep" "$F_REFERENCE"
+  kv "Keep" "$F_UNMASKED"
+  info "Open the masked file in a text editor and check it before you send anything."
+  next "${PROG} upload ${run_id}"
+}
+
+# ---------------------------------------------------------------- list
+
+RUNS_LOG=".plumb-runs"     # a small local notebook of what was done; never sent
+
+# log_event "<folder>" "<run id>" "<event>" ["<detail>"] ["<second detail>"]
+log_event() {
+  [ -n "$2" ] || return 0
+  printf '%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$(date '+%Y-%m-%d %H:%M')" "${4:-}" "${5:-}" >> "$1/$RUNS_LOG" 2>/dev/null || true
+}
+
+# one_line "<text>"  -> the text with tabs and line breaks turned into spaces
+one_line() { printf '%s' "$1" | tr '\t\n\r' '   '; }
+
+# log_field "<folder>" "<run id>" "<event>" <field number>  -> last value logged
+log_field() {
+  [ -f "$1/$RUNS_LOG" ] || return 0
+  awk -F '\t' -v id="$2" -v ev="$3" -v n="$4" '$1 == id && $2 == ev { v = $n } END { printf "%s", v }' "$1/$RUNS_LOG"
+}
+
+# is_run_id "<text>"  -> true when the text is exactly a run ID
+is_run_id() { [ -n "$1" ] && [ "$(run_id_in "$1")" = "$1" ]; }
+
+# run_status "<folder>" "<run id>"  -> sets RUN_STATUS and RUN_NEXT
+RUN_STATUS=""; RUN_NEXT=""
+run_status() {
+  local d="$1" id="$2" f="" unmasked=0 report=0 report_name="" sent="" lt="" checked=""
+  for f in "$d"/*"$id"*-unmasked-*; do [ -e "$f" ] && unmasked=1; done
+  for f in "$d"/report-"$id"-to-*.html; do
+    case "$f" in *-unmasked-*) continue ;; esac
+    if [ -e "$f" ]; then report=1; report_name="${f##*/}"; fi
+  done
+  check_state "$d" "$id"
+  # Uploaded, unless the run was deleted from the service after that.
+  if [ -f "$d/$RUNS_LOG" ]; then
+    sent="$(awk -F '\t' -v id="$id" '$1 == id && ($2 == "uploaded" || $2 == "deleted") { v = $2 } END { printf "%s", v }' "$d/$RUNS_LOG")"
+  fi
+  # The latest real check, local or online, when its saved result is still here.
+  if [ -f "$d/$RUNS_LOG" ]; then
+    lt="$(awk -F '\t' -v id="$id" '$1 == id && ($2 == "localcheck" || $2 == "onlinecheck") { v = $2 " " $4 } END { printf "%s", v }' "$d/$RUNS_LOG")"
+  fi
+  case "$lt" in
+    "localcheck "*)  f="$d/.plumb-local-$id-to-${lt#* }" ;;
+    "onlinecheck "*) f="$d/.plumb-online-$id-to-${lt#* }" ;;
+    *)               f="" ;;
+  esac
+  if [ -n "$f" ] && [ -f "$f" ]; then
+    local_verdict "$f"
+    checked="checked ${lt#* }: $VERDICT"
+  fi
+  if [ "$unmasked" -eq 1 ] || [ -n "$(log_field "$d" "$id" unmasked 3)" ]; then
+    RUN_STATUS="Unmasked"; RUN_NEXT="done"
+  elif [ "$report" -eq 1 ]; then
+    RUN_STATUS="Report downloaded"; RUN_NEXT="${PROG} unmask -r KEEP-reference-$id.yaml -i ${report_name}"
+  elif [ "$CHECK_STATE" = "ready" ]; then
+    RUN_STATUS="Ready for ${CHECK_TARGET}"; RUN_NEXT="${PROG} summary $id"
+  elif [ "$CHECK_STATE" = "checking" ]; then
+    RUN_STATUS="Checking for ${CHECK_TARGET}"; RUN_NEXT="${PROG} status $id   ${DIM}again in a moment${R}"
+  elif [ "$sent" = "uploaded" ]; then
+    if [ -n "$checked" ]; then
+      RUN_STATUS="Uploaded, $checked"; RUN_NEXT="${PROG} summary $id"
+    else
+      RUN_STATUS="Uploaded, not checked yet"; RUN_NEXT="${PROG} check $id --target <version>"
+    fi
+  else
+    if [ -n "$checked" ]; then RUN_STATUS="Collected, $checked"; else RUN_STATUS="Collected"; fi
+    RUN_NEXT="${PROG} upload $id"
+  fi
+}
+
+# banner_real "<command title>" "<what it really does>"
+banner_real() {
+  printf '\n%s%s%s %s%s%s  %s%s %s%s\n' "$B" "$BLUE" "$PROG" "$R" "$DIM" "$VERSION" "$DOT" "$R" "$DIM" "$TAGLINE$R"
+  rule
+  printf '%s%s%s\n' "$B" "$1" "$R"
+  printf '%s%s This command is real: %s%s\n' "$GOLD" "$WARN_MARK" "$2" "$R"
+}
+
+# short_time "<2026-12-19T08:30:00Z>"  -> 2026-12-19 08:30 UTC
+short_time() {
+  case "$1" in
+    ????-??-??T??:??:*) printf '%s %s UTC' "${1:0:10}" "${1:11:5}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# The service answers 'list' with tab-separated lines (see service_runs):
+#   R  run_id state created_at uploaded_at uploaded_by current_full
+#      keep_until checks bytes rejected_code name
+#   C  run_id check_id target verdict checked_at
+# An empty value arrives as "-".
+
+# remote_field "<lines file>" "<run id>" <field number>
+# Prints one field of a run's line, or nothing when it is empty or absent.
+remote_field() {
+  awk -F '\t' -v id="$2" -v n="$3" '$1 == "R" && $2 == id { v = $n } END { if (v != "-") printf "%s", v }' "$1"
+}
+
+# remote_cell "<lines file>" "<run id>"  -> the run's status on the service,
+# in the same words the local status uses
+remote_cell() {
+  awk -F '\t' -v id="$2" '
+    $1 == "R" && $2 == id { state = $3; n = $9 + 0; code = $11 }
+    $1 == "C" && $2 == id { target = $4; verdict = $5 }
+    END {
+      if (state == "") out = "Not on the service"
+      else if (state == "uploaded" && n > 0) {
+        out = "Checked " (target == "-" ? "?" : target)
+        if (verdict != "-" && verdict != "") out = out ": " verdict
+        if (n > 1) out = out " (" n " checks)"
+      }
+      else if (state == "uploaded")      out = "Uploaded, not checked yet"
+      else if (state == "awaiting_file") out = "Upload not finished"
+      else if (state == "deleting")      out = "Being deleted"
+      else if (state == "rejected")      out = "Refused" (code != "-" && code != "" ? " (" code ")" : "")
+      else out = state
+      printf "%s", out
+    }' "$1"
+}
+
+# show_checks_here "<folder>" "<run id>"  -> the checks whose saved result is
+# in the folder, made here or fetched from the service: target, verdict, when
+show_checks_here() {
+  local f="" t="" any=0 how=""
+  for f in "$1"/.plumb-local-"$2"-to-* "$1"/.plumb-online-"$2"-to-*; do
+    [ -f "$f" ] || continue
+    t="${f##*-to-}"
+    local_verdict "$f"
+    case "${f##*/}" in
+      .plumb-online-*) how="online check, fetched  $(res_value "$f" check_id)" ;;
+      *)               how="local check" ;;
+    esac
+    printf '  %-8s %-9s %-21s %s%s%s\n' "$t" "$VERDICT" "$(res_value "$f" checked_at)" "$DIM" "$how" "$R"
+    any=1
+  done
+  if [ "$any" -eq 0 ]; then info "None here yet. Check on this machine: ${PROG} check $2 --target <version> --local"; fi
+}
+
+# show_checks_remote "<lines file>" "<run id>"  -> the checks the service holds
+show_checks_remote() {
+  local kind="" id="" check="" t="" verdict="" at="" any=0
+  while IFS=$'\t' read -r kind id check t verdict at; do
+    if [ "$kind" != "C" ] || [ "$id" != "$2" ]; then continue; fi
+    printf '  %-8s %-9s %-21s %s%s%s\n' "$t" "$verdict" "$(short_time "$at")" "$DIM" "$check" "$R"
+    any=1
+  done < "$1"
+  if [ "$any" -eq 0 ]; then info "None yet. Ask for one: ${PROG} check $2 --target <version>"; fi
+}
+
+# show_run_here "<folder>" "<run id>"  -> what this folder knows about a run
+show_run_here() {
+  local dir="$1" want="$2" label="" when=""
+  label="$(log_field "$dir" "$want" collected 4)"
+  kv "Run ID" "${B}${want}${R}"
+  kv "Label" "${label:-none}"
+  when="$(log_field "$dir" "$want" uploaded 4)"; [ -n "$when" ] && kv "Report name" "$when"
+  when="$(log_field "$dir" "$want" uploaded 5)"; [ -n "$when" ] && kv "Note" "$when"
+  kv "Collected" "$(log_field "$dir" "$want" collected 3)"
+  when="$(log_field "$dir" "$want" uploaded 3)";   [ -n "$when" ] && kv "Uploaded" "$when"
+  when="$(log_field "$dir" "$want" checked 3)";    [ -n "$when" ] && kv "Checked" "$when  ${DIM}against v$(log_field "$dir" "$want" checked 4)${R}"
+  when="$(log_field "$dir" "$want" downloaded 3)"; [ -n "$when" ] && kv "Downloaded" "$when"
+  when="$(log_field "$dir" "$want" unmasked 3)";   [ -n "$when" ] && kv "Unmasked" "$when"
+  when="$(log_field "$dir" "$want" deleted 3)";    [ -n "$when" ] && kv "Deleted" "$when  ${DIM}from the service; the files here stayed${R}"
+  kv "Status" "$RUN_STATUS"
+}
+
+# show_run_files "<folder>" "<run id>"
+show_run_files() {
+  local f="" role=""
+  section "Files"
+  for f in "$1"/*"$2"*; do
+    [ -e "$f" ] || continue
+    case "${f##*/}" in
+      UPLOAD-masked-*) role="send this one" ;;
+      *-unmasked-*|KEEP-*) role="keep, real names inside" ;;
+      *) role="masked, as received" ;;
+    esac
+    printf '  %-58s %s%s%s\n' "${f##*/}" "$DIM" "$role" "$R"
+  done
+}
+
+# show_run_remote "<lines file>" "<run id>"  -> what the service holds about a run
+show_run_remote() {
+  local f="$1" id="$2" v=""
+  kv "Run ID" "${B}${id}${R}"
+  v="$(remote_field "$f" "$id" 12)";  kv "Report name" "${v:-none}"
+  v="$(remote_field "$f" "$id" 4)";   [ -n "$v" ] && kv "First sent" "$(short_time "$v")"
+  v="$(remote_field "$f" "$id" 5)";   [ -n "$v" ] && kv "Uploaded" "$(short_time "$v")  ${DIM}by $(remote_field "$f" "$id" 6)${R}"
+  v="$(remote_field "$f" "$id" 7)";   [ -n "$v" ] && kv "Cluster version" "$v"
+  v="$(remote_field "$f" "$id" 10)";  [ -n "$v" ] && kv "Masked file" "$v bytes"
+  v="$(remote_field "$f" "$id" 8)";   [ -n "$v" ] && kv "Kept until" "$(short_time "$v")"
+  kv "Status" "$(remote_cell "$f" "$id")"
+}
+
+cmd_list() {
+  local dir="." dir_given=0 want="" ids="" id="" f="" label="" when="" count=0
+  local mode="" set_up=0 host="" remote="" remote_ok=0 remote_why="" rc=0 here=0 there=0
+  local kind="" state="" uploaded="" by="" name="" cut=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -d|--dir)    need_value "$1" $# list; dir="$2"; dir_given=1; shift 2 ;;
+      --dir=*)     dir="${1#*=}"; dir_given=1; shift ;;
+      --local)     [ "$mode" != "remote" ] || die_usage "Give --local or --remote, not both. Without either, list shows both." list
+                   mode="local"; shift ;;
+      --remote)    [ "$mode" != "local" ] || die_usage "Give --local or --remote, not both. Without either, list shows both." list
+                   mode="remote"; shift ;;
+      -h|--help)   usage_list; exit "$EXIT_OK" ;;
+      -*)          die_usage "list does not know the option '$1'." list ;;
+      *)
+        [ -z "$want" ] || die_usage "list takes one run ID, and got a second: '$1'." list
+        want="$1"; shift ;;
+    esac
+  done
+  if [ -n "$want" ]; then
+    is_run_id "$want" || die_usage "'$want' is not a run ID. A run ID looks like PLB-7K3Q-9F2A." list
+  fi
+
+  # Where to look. --local: this folder. --remote: the service. Neither:
+  # both, when 'configure' has saved an address and a key; else this folder.
+  load_config
+  if [ -n "$CFG_ADDRESS" ] && [ -n "$CFG_KEY" ]; then set_up=1; host="$(host_of "$CFG_ADDRESS")"; fi
+  if [ "$mode" = "remote" ]; then
+    [ "$dir_given" -eq 0 ] || die_usage "-d names a folder on this machine, so it does not go with --remote." list
+    [ "$set_up" -eq 1 ] || die_fail "${PROG} is not set up for the service, so there is nothing to ask. Run '${PROG} configure'. For this folder: ${PROG} list --local"
+  elif [ -z "$mode" ]; then
+    if [ "$set_up" -eq 1 ]; then mode="both"; else mode="local"; fi
+  fi
+
+  if [ "$mode" != "remote" ]; then
+    dir="${dir%/}"; [ -n "$dir" ] || dir="/"
+    [ -d "$dir" ] || die_fail "The folder '$dir' does not exist."
+    # Run IDs come from the names of the files in the folder.
+    for f in "$dir"/KEEP-reference-PLB-*.yaml "$dir"/UPLOAD-masked-PLB-*.yaml "$dir"/report-PLB-*.html; do
+      [ -e "$f" ] || continue
+      id="$(run_id_in "${f##*/}")"
+      [ -n "$id" ] || continue
+      case " $ids " in *" $id "*) ;; *) ids="$ids $id" ;; esac
+    done
+  fi
+
+  if [ "$mode" != "local" ]; then
+    remote="$(mktemp "${TMPDIR:-/tmp}/plumb-runs.XXXXXX")" || die_fail "Cannot make a temporary file."
+    service_runs "$remote" "$want" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      remote_ok=1
+    elif [ "$rc" -eq 2 ]; then
+      remote_ok=1; : > "$remote"            # asked, and the service has no such run
+    else
+      remote_why="$REMOTE_WHY"; : > "$remote"
+      if [ "$mode" = "remote" ]; then rm -f "$remote"; die_fail "$remote_why Nothing is listed."; fi
+    fi
+    cut="$(awk -F '\t' '$1 == "T" { print $2 }' "$remote")"
+  fi
+
+  # ---- one run
+  if [ -n "$want" ]; then
+    case " $ids " in *" $want "*) here=1 ;; esac
+    if [ -n "$remote" ] && [ -n "$(awk -F '\t' -v id="$want" '$1 == "R" && $2 == id { print 1; exit }' "$remote")" ]; then there=1; fi
+    if [ "$mode" = "local" ]; then
+      [ "$here" -eq 1 ] || die_fail "No files for run $want in '$dir'."
+      banner "Run $want"
+      run_status "$dir" "$want"
+      show_run_here "$dir" "$want"
+      section "Checks here"
+      show_checks_here "$dir" "$want"
+      show_run_files "$dir" "$want"
+      if [ "$RUN_NEXT" = "done" ]; then printf '\n'; else next "$RUN_NEXT"; fi
+      return 0
+    fi
+    if [ "$here" -eq 0 ] && [ "$there" -eq 0 ]; then
+      rm -f "$remote"
+      if [ "$mode" = "remote" ]; then die_fail "The service has no run $want for your account."; fi
+      if [ "$remote_ok" -eq 1 ]; then die_fail "No files for run $want in '$dir', and the service has no run $want for your account."; fi
+      die_fail "No files for run $want in '$dir'. The service was not asked: $remote_why"
+    fi
+    banner_real "Run $want" "it asks ${host} about this run. Your key is sent once, for a one-hour token."
+    if [ "$mode" = "both" ]; then
+      section "Here  ${DIM}(folder ${dir})${R}"
+      if [ "$here" -eq 1 ]; then
+        run_status "$dir" "$want"
+        show_run_here "$dir" "$want"
+      else
+        info "No files for this run in this folder."
+      fi
+    fi
+    section "On the service  ${DIM}(${host})${R}"
+    if [ "$there" -eq 1 ]; then
+      show_run_remote "$remote" "$want"
+    elif [ "$remote_ok" -eq 1 ]; then
+      info "Not on the service."
+    else
+      warn "The service was not asked: $remote_why"
+    fi
+    if [ "$mode" = "both" ] && [ "$here" -eq 1 ]; then
+      section "Checks here"
+      show_checks_here "$dir" "$want"
+    fi
+    if [ "$there" -eq 1 ]; then
+      section "Checks on the service"
+      show_checks_remote "$remote" "$want"
+    fi
+    if [ "$mode" = "both" ] && [ "$here" -eq 1 ]; then show_run_files "$dir" "$want"; fi
+    rm -f "$remote"
+    if [ "$here" -eq 1 ] && [ "$RUN_NEXT" != "done" ]; then next "$RUN_NEXT"; else printf '\n'; fi
+    return 0
+  fi
+
+  # ---- every run, this folder only
+  if [ "$mode" = "local" ]; then
+    banner "Runs in ${dir}"
+    if [ -z "$ids" ]; then
+      info "No runs here yet."
+      next "${PROG} collect"
+      return 0
+    fi
+    printf '  %s%-15s %-12s %-17s %s%s\n' "$GREY" "RUN ID" "LABEL" "COLLECTED" "STATUS" "$R"
+    for id in $ids; do
+      run_status "$dir" "$id"
+      label="$(log_field "$dir" "$id" collected 4)"
+      when="$(log_field "$dir" "$id" collected 3)"
+      printf '  %s%-15s%s %-12s %-17s %s\n' "$B" "$id" "$R" "${label:--}" "${when:--}" "$RUN_STATUS"
+      count=$((count + 1))
+    done
+    printf '\n'
+    info "$count run(s) in this folder. For one run: ${PROG} list <run id>"
+    if [ "$set_up" -eq 1 ]; then
+      info "The service was not asked (--local). For both: ${PROG} list"
+    else
+      info "Only this folder is shown: ${PROG} is not set up for the service ('${PROG} configure')."
+    fi
+    printf '\n'
+    return 0
+  fi
+
+  # ---- every run, the service only
+  if [ "$mode" = "remote" ]; then
+    banner_real "Runs on ${host}" "it asks ${host} for your account's runs. Your key is sent once, for a one-hour token."
+    printf '\n'
+    while IFS=$'\t' read -r kind id _ _ uploaded by _ _ _ _ _ name; do
+      [ "$kind" = "R" ] || continue
+      if [ "$count" -eq 0 ]; then
+        printf '  %s%-15s %-21s %-12s %-31s %s%s\n' "$GREY" "RUN ID" "UPLOADED" "BY" "STATUS" "NAME" "$R"
+      fi
+      if [ "$uploaded" = "-" ]; then when="-"; else when="$(short_time "$uploaded")"; fi
+      printf '  %s%-15s%s %-21s %-12s %-31s %s\n' "$B" "$id" "$R" "$when" "$by" "$(remote_cell "$remote" "$id")" "$name"
+      count=$((count + 1))
+    done < "$remote"
+    rm -f "$remote"
+    if [ "$count" -eq 0 ]; then
+      info "The service holds no runs for your account."
+      next "${PROG} upload"
+      return 0
+    fi
+    printf '\n'
+    info "$count run(s) on the service. For one run: ${PROG} list <run id> --remote"
+    [ -z "$cut" ] || warn "The service listed $cut runs and has more. Older ones are not shown."
+    info "This folder was not read (--remote). For both: ${PROG} list"
+    printf '\n'
+    return 0
+  fi
+
+  # ---- every run, here and on the service, side by side
+  banner_real "Runs in ${dir} and on ${host}" "it asks ${host} for your account's runs. Your key is sent once, for a one-hour token."
+  printf '\n'
+  [ "$remote_ok" -eq 1 ] || { warn "The service was not asked: $remote_why"; info "Showing this folder only."; printf '\n'; }
+  printf '  %s%-15s %-32s %-31s %s%s\n' "$GREY" "RUN ID" "HERE" "SERVICE" "LABEL or NAME" "$R"
+  for id in $ids; do
+    run_status "$dir" "$id"
+    label="$(log_field "$dir" "$id" collected 4)"
+    [ -n "$label" ] || label="$(remote_field "$remote" "$id" 12)"
+    if [ "$remote_ok" -eq 1 ]; then state="$(remote_cell "$remote" "$id")"; else state="not asked"; fi
+    printf '  %s%-15s%s %-32s %-31s %s\n' "$B" "$id" "$R" "$RUN_STATUS" "$state" "${label:--}"
+    count=$((count + 1))
+  done
+  # Runs the service holds that have no files in this folder.
+  while IFS=$'\t' read -r kind id _ _ _ _ _ _ _ _ _ name; do
+    [ "$kind" = "R" ] || continue
+    case " $ids " in *" $id "*) continue ;; esac
+    printf '  %s%-15s%s %-32s %-31s %s\n' "$B" "$id" "$R" "No files here" "$(remote_cell "$remote" "$id")" "$name"
+    count=$((count + 1))
+  done < "$remote"
+  rm -f "$remote"
+  printf '\n'
+  if [ "$count" -eq 0 ]; then
+    info "No runs here, and none on the service."
+    next "${PROG} collect"
+    return 0
+  fi
+  info "$count run(s). For one run: ${PROG} list <run id>"
+  [ -z "$cut" ] || warn "The service listed $cut runs and has more. Older ones are not shown."
+  info "This folder only: ${PROG} list --local    The service only: ${PROG} list --remote"
+  printf '\n'
+}
+
+# ---------------------------------------------------------------- check
+
+# Sample values for the echo build. In the real version the current version
+# comes from your upload and the newest supported version from the service.
+CUR_VERSION="1.31"
+NEWEST_VERSION="1.35"
+READY_AFTER="${PLUMB_READY_AFTER:-12}"   # echo build: a check shows as Ready after this many seconds
+
+TARGET=""
+# set_target "<text>" "<command>"  -> sets TARGET to a clean version such as 1.35
+set_target() {
+  local v="${1#v}" re='^1\.[0-9]+$' m=0
+  [[ "$v" =~ $re ]] || die_usage "'$1' is not a Kubernetes version. Write it like 1.35." "$2"
+  m="${v#1.}"
+  if [ "$m" -le "${CUR_VERSION#1.}" ]; then
+    die_fail "Your cluster is on v${CUR_VERSION}. The target must be a newer version."
+  fi
+  if [ "$m" -gt "${NEWEST_VERSION#1.}" ]; then
+    die_fail "Plumb does not cover v${v} yet. The newest version it supports is v${NEWEST_VERSION}."
+  fi
+  TARGET="$v"
+}
+
+# path_to "<target>"  -> prints v1.31 → v1.32 → ... up to the target
+path_to() {
+  local m="${CUR_VERSION#1.}" end="${1#1.}" out="v${CUR_VERSION}"
+  while [ "$m" -lt "$end" ]; do
+    m=$((m + 1)); out="${out} ${ARROW} v1.${m}"
+  done
+  printf '%s' "$out"
+}
+
+# steps_to "<target>"  -> how many upgrades that is, as words
+steps_to() {
+  local n=$(( ${1#1.} - ${CUR_VERSION#1.} ))
+  if [ "$n" -eq 1 ]; then printf 'one upgrade'; else printf '%s upgrades, one minor version at a time' "$n"; fi
+}
+
+# target_in "<file name>"  -> the target version in a report's name, or nothing
+target_in() {
+  local re='-to-(1\.[0-9]+)\.'
+  if [[ "$1" =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+}
+
+# check_state "<folder>" "<run id>" ["<target>"]
+# Sets CHECK_TARGET and CHECK_STATE (none, checking, ready) for the latest
+# check of a run, or for the check against one target.
+CHECK_TARGET=""; CHECK_STATE="none"
+check_state() {
+  local d="$1" id="$2" want="${3:-}" line="" started="" now=0
+  CHECK_TARGET=""; CHECK_STATE="none"
+  [ -f "$d/$RUNS_LOG" ] || return 0
+  line="$(awk -F '\t' -v id="$id" -v t="$want" '$1 == id && $2 == "checked" && (t == "" || $4 == t) { v = $4 "\t" $5 } END { printf "%s", v }' "$d/$RUNS_LOG")"
+  [ -n "$line" ] || return 0
+  CHECK_TARGET="${line%%$'\t'*}"; started="${line##*$'\t'}"
+  now="$(date '+%s')"
+  if [ -n "$(awk -F '\t' -v id="$id" -v t="$CHECK_TARGET" '$1 == id && $2 == "ready" && $4 == t { print 1; exit }' "$d/$RUNS_LOG")" ]; then
+    CHECK_STATE="ready"
+  elif [ -n "$started" ] && [ $((now - started)) -ge "$READY_AFTER" ]; then
+    CHECK_STATE="ready"
+  else
+    CHECK_STATE="checking"
+  fi
+}
+
+# one_run "<folder>" "<command>"  -> sets ONE_RUN to the only run in a folder
+ONE_RUN=""
+one_run() {
+  local f="" id="" ids="" n=0
+  ONE_RUN=""
+  for f in "$1"/KEEP-reference-PLB-*.yaml; do
+    [ -e "$f" ] || continue
+    id="$(run_id_in "${f##*/}")"
+    [ -n "$id" ] && { ids="$ids $id"; n=$((n + 1)); }
+  done
+  if [ "$n" -eq 0 ]; then
+    die_usage "No run was found in '$1'. If its files are in another folder, add -d <folder>. Otherwise run '${PROG} collect' first." "$2"
+  elif [ "$n" -gt 1 ]; then
+    die_usage "There are $n runs here. Say which one: ${PROG} $2 <run id>. Run '${PROG} list' to see them." "$2"
+  fi
+  ONE_RUN="${ids# }"
+}
+
+# ---------------------------------------------------------------- check --local
+
+# The local check is real. It reads two files on this machine: the file that
+# collect wrote, and the rules table (rules.yaml). Nothing is sent anywhere.
+# It prints tab-separated lines:
+#   M  key  value
+#   F  rank  severity  point  rule  release  title  kind  affected  detail  fix  source  basis
+#   H  rank  severity  point  rule  release  title  how  fix  source  basis
+#   P  group  point  label  state  findings  by hand
+read -r -d '' PLUMB_CHECK_AWK <<'AWK' || true
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+function unesc(s,   out, i, c, n) {
+  out = ""; n = length(s)
+  for (i = 1; i <= n; i++) {
+    c = substr(s, i, 1)
+    if (c == "\\" && i < n) { i++; c = substr(s, i, 1) }
+    out = out c
+  }
+  return out
+}
+function unq(s,   n) {
+  s = trim(s); n = length(s)
+  if (n >= 2 && substr(s, 1, 1) == "\"" && substr(s, n, 1) == "\"") s = unesc(substr(s, 2, n - 2))
+  return s
+}
+function minor(v,   p) {
+  sub(/^v/, "", v); split(v, p, ".")
+  if (p[1] != "1" || p[2] !~ /^[0-9]+/) return -1
+  return p[2] + 0
+}
+function dash(s) { return (s == "" ? "-" : s) }     # a tab-separated line must not have an empty field
+function clean(s) { gsub(/[\t\r\n]/, " ", s); return s }
+function rank(sev) {
+  if (sev == "critical") return 1; if (sev == "high") return 2; if (sev == "medium") return 3
+  if (sev == "low") return 4; return 5
+}
+function applies(rel,   m) {
+  if (rel == "all" || rel == "past") return 1
+  m = minor(rel); if (m < 0) return 0
+  return (cur < m && m <= tgt)
+}
+function finding(i, kind, who, detail, node, sev,   role) {
+  if (sev == "") sev = R[i, "severity"]
+  role = (kind == "Node" ? ROLE[who] : (node != "" && index(node, " ") == 0 ? ROLE[node] : ""))
+  printf "F\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", rank(sev), sev, R[i, "point"], R[i, "id"], R[i, "release"], clean(R[i, "title"]), kind, clean(who), clean(detail), clean(R[i, "fix"]), R[i, "source"], R[i, "basis"], clean(kind == "Node" ? who : node), role
+  pfind[R[i, "point"]]++
+}
+function byhand(i, how) {
+  if (DISTRO != "" && R[i, "how_" DISTRO] != "") how = R[i, "how_" DISTRO]
+  printf "H\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", rank(R[i, "severity"]), R[i, "severity"], R[i, "point"], R[i, "id"], R[i, "release"], clean(R[i, "title"]), clean(how), clean(R[i, "fix"]), R[i, "source"], R[i, "basis"]
+  phand[R[i, "point"]]++
+}
+function missing(word,   j) {       # was this kind of data refused during collect?
+  for (j = 1; j <= N["not_collected"]; j++) if (index(tolower(D["not_collected", j, "what"]), word) > 0) return 1
+  return 0
+}
+function uniq(s,   n, w, i, out, had) {
+  n = split(s, w, " "); out = ""
+  for (i = 1; i <= n; i++) if (!((w[i]) in had)) { had[w[i]] = 1; out = out (out == "" ? "" : " ") w[i] }
+  return out
+}
+function point(group, id, label,   state) {
+  if (pfind[id] > 0) state = "findings"
+  else if (phand[id] > 0) state = "byhand"
+  else if (pnodata[id] > 0 && pran[id] == 0) state = "nodata"
+  else if (pran[id] > 0) state = "clear"
+  else if (prows[id] > 0) state = "none"
+  else state = "notchecked"
+  printf "P\t%s\t%s\t%s\t%s\t%d\t%d\n", group, id, label, state, pfind[id] + 0, phand[id] + 0
+}
+
+{
+  line = $0
+  t = trim(line)
+  if (t == "" || substr(t, 1, 1) == "#") next
+  isrules = (FILENAME == ARGV[1])
+  if (line ~ /^[A-Za-z_]+:[ \t\r]*$/) { sec = t; sub(/:$/, "", sec); if (!isrules) seen[sec] = 1; next }
+  if (line ~ /^  - "/) { v = line; sub(/^  - /, "", v); L[sec, ++LN[sec]] = unq(v); next }
+  if (line ~ /^  - /) {
+    if (isrules) nr++; else N[sec]++
+    line = "    " substr(line, 5)
+  }
+  c = index(line, ":"); if (c == 0) next
+  k = trim(substr(line, 1, c - 1)); v = unq(substr(line, c + 1))
+  if (line ~ /^    /) { if (isrules) R[nr, k] = v; else D[sec, N[sec], k] = v }
+  else if (line ~ /^  /) { if (isrules) RS_[k] = v; else S[sec, k] = v }
+}
+
+END {
+  cur = minor(S["cluster", "version"]); tgt = minor(TARGET)
+  skew = RS_["kubelet_max_skew"] + 0; if (skew == 0) skew = 3
+  printf "M\tcurrent_full\t%s\n", S["cluster", "version"]
+  printf "M\tcurrent\t1.%d\n", cur
+  printf "M\trun_id\t%s\n", S["plumb", "run_id"]
+  printf "M\tkind\t%s\n", S["plumb", "kind"]
+  printf "M\tcollected_at\t%s\n", S["plumb", "collected_at"]
+  printf "M\trules_version\t%s\n", RS_["version"]
+  printf "M\trules_rows\t%d\n", nr
+  printf "M\tnodes\t%d\n", N["nodes"]
+  printf "M\tworkloads\t%d\n", N["workloads"]
+  DISTRO = ""
+  if (index(S["cluster", "version"], "+k3s") > 0) DISTRO = "k3s"
+  else if (index(S["cluster", "version"], "+rke2") > 0) DISTRO = "rke2"
+  printf "M\tdistro\t%s\n", DISTRO
+  # What was read: one line per node, and a count of everything else.
+  for (j = 1; j <= N["nodes"]; j++) {
+    ROLE[D["nodes", j, "name"]] = D["nodes", j, "role"]
+    printf "N\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", clean(D["nodes", j, "name"]), dash(D["nodes", j, "role"]), dash(D["nodes", j, "kubelet"]), dash(clean(D["nodes", j, "runtime"])), dash(clean(D["nodes", j, "os_image"])), dash(D["nodes", j, "ready"]), dash(D["nodes", j, "cgroup"])
+  }
+  for (j = 1; j <= N["workloads"]; j++) wkinds[D["workloads", j, "kind"]]++
+  wlist = ""
+  nk = split("Deployment StatefulSet DaemonSet CronJob", kn, " ")
+  for (j = 1; j <= nk; j++) if (wkinds[kn[j]] > 0) wlist = wlist ", " wkinds[kn[j]] " " kn[j] (wkinds[kn[j]] == 1 ? "" : "s")
+  printf "C\tWorkloads\t%d\t%s\n", N["workloads"], substr(wlist, 3)
+  printf "C\tPods\t%s\t%s\n", (S["health", "pods_total"] == "" ? "-" : S["health", "pods_total"]), (S["health", "pods_total"] == "" ? "" : N["unmanaged_pods"] + 0 " without a controller")
+  printf "C\tAPI versions\t%d\tserved by the cluster\n", LN["api_versions"]
+  printf "C\tCustom resources\t%d\t\n", N["custom_resources"]
+  printf "C\tAdmission webhooks\t%d\t\n", N["admission_webhooks"]
+  printf "C\tAggregated APIs\t%d\t\n", N["aggregated_apis"]
+  printf "C\tDisruption budgets\t%d\t\n", N["disruption_budgets"]
+  printf "C\tStorage classes\t%d\t\n", N["storage_classes"]
+  for (j = 1; j <= N["not_collected"]; j++) printf "X\t%s\t%s\n", clean(D["not_collected", j, "what"]), clean(D["not_collected", j, "why"])
+
+  for (i = 1; i <= nr; i++) {
+    ck = R[i, "check"]; pt = R[i, "point"]; rel = R[i, "release"]
+    prows[pt]++
+    if (!applies(rel)) continue
+
+    if (ck == "manual") { byhand(i, R[i, "how"]); continue }
+
+    if (ck == "upgrade-path") {
+      pran[pt]++
+      if (tgt - cur > 1) {
+        path = "v1." cur
+        for (m = cur + 1; m <= tgt; m++) path = path " > v1." m
+        finding(i, "Path", path, (tgt - cur) " upgrades")
+      }
+      continue
+    }
+
+    if (ck == "kubelet-midway") {
+      pran[pt]++
+      if (tgt - cur > skew) finding(i, "Path", "v1." cur " to v1." tgt, "upgrade the kubelets at least once before the control plane goes past v1." (cur + skew))
+      continue
+    }
+
+    if (ck == "api-removed") {
+      m = minor(rel); old = (rel == "past" || (m >= 0 && cur >= m))
+      if (missing("api versions") && N["workloads"] == 0) { pnodata[pt]++; continue }
+      pran[pt]++
+      if (!old) for (j = 1; j <= LN["api_versions"]; j++) if (L["api_versions", j] == R[i, "api"])
+        finding(i, "API version", R[i, "api"], "served by this cluster, as on every cluster below v" rel "; the file cannot show whether anything still uses it", "", R[i, "served_severity"])
+      for (j = 1; j <= N["workloads"]; j++) if (D["workloads", j, "applied_api"] == R[i, "api"])
+        finding(i, D["workloads", j, "kind"], D["workloads", j, "namespace"] "/" D["workloads", j, "name"], "last applied as " R[i, "api"] "; use " R[i, "replacement"], D["workloads", j, "nodes"])
+      continue
+    }
+
+    if (ck ~ /^(kubelet-|cgroup-v1$|runtime-match$|nodes-)/) {
+      if (N["nodes"] == 0) { pnodata[pt]++; continue }
+      pran[pt]++; unknown = 0
+      for (j = 1; j <= N["nodes"]; j++) {
+        nm = D["nodes", j, "name"]; km = minor(D["nodes", j, "kubelet"])
+        if (ck == "kubelet-too-old" && km >= 0 && km < cur && tgt - km > skew)
+          finding(i, "Node", nm, "kubelet v1." km ", control plane v1." cur "; upgrade it before the control plane goes past v1." (km + skew))
+        if (ck == "kubelet-newer" && km > cur) finding(i, "Node", nm, "kubelet v1." km ", control plane v1." cur)
+        if (ck == "kubelet-mixed" && km >= 0 && km < cur && tgt - km <= skew) finding(i, "Node", nm, "kubelet v1." km ", control plane v1." cur)
+        if (ck == "cgroup-v1") {
+          if (D["nodes", j, "cgroup"] == "v1") finding(i, "Node", nm, "cgroup v1")
+          else if (D["nodes", j, "cgroup"] != "v2") unknown++
+        }
+        if (ck == "runtime-match" && index(D["nodes", j, "runtime"], R[i, "match"]) == 1) finding(i, "Node", nm, D["nodes", j, "runtime"])
+        if (ck == "nodes-not-ready" && D["nodes", j, "ready"] != "True") finding(i, "Node", nm, "Ready is " D["nodes", j, "ready"])
+        if (ck == "nodes-cordoned" && D["nodes", j, "unschedulable"] == "true") finding(i, "Node", nm, "unschedulable")
+      }
+      if (ck == "cgroup-v1" && unknown > 0) byhand(i, "The collected file does not say which cgroup version " unknown " of " N["nodes"] " nodes use. " R[i, "how"])
+      continue
+    }
+
+    if (ck == "storage-provisioner") {
+      if (N["storage_classes"] == 0 && missing("storage")) { pnodata[pt]++; continue }
+      pran[pt]++
+      for (j = 1; j <= N["storage_classes"]; j++) if (D["storage_classes", j, "provisioner"] == R[i, "match"])
+        finding(i, "StorageClass", D["storage_classes", j, "name"], "provisioner " R[i, "match"])
+      continue
+    }
+
+    if (ck == "crd-stored-not-served" || ck == "crd-many-stored") {
+      if (N["custom_resources"] == 0 && missing("custom resource")) { pnodata[pt]++; continue }
+      pran[pt]++
+      for (j = 1; j <= N["custom_resources"]; j++) {
+        ns_ = split(D["custom_resources", j, "stored_versions"], st, " ")
+        nv = split(D["custom_resources", j, "versions"], ve, " "); split(D["custom_resources", j, "served"], sv, " ")
+        bad = ""
+        for (a = 1; a <= ns_; a++) for (b = 1; b <= nv; b++) if (ve[b] == st[a] && sv[b] == "false") bad = bad (bad == "" ? "" : ", ") st[a]
+        if (ck == "crd-stored-not-served" && bad != "") finding(i, "CustomResourceDefinition", D["custom_resources", j, "name"], "stored in " bad ", which is not served")
+        if (ck == "crd-many-stored" && bad == "" && ns_ > 1) finding(i, "CustomResourceDefinition", D["custom_resources", j, "name"], "stored versions: " D["custom_resources", j, "stored_versions"])
+      }
+      continue
+    }
+
+    if (ck == "aggregated-unavailable") {
+      if (N["aggregated_apis"] == 0 && missing("aggregated")) { pnodata[pt]++; continue }
+      pran[pt]++
+      for (j = 1; j <= N["aggregated_apis"]; j++) if (D["aggregated_apis", j, "available"] != "True")
+        finding(i, "APIService", D["aggregated_apis", j, "name"], "Available is " D["aggregated_apis", j, "available"] "; backed by " D["aggregated_apis", j, "service_namespace"] "/" D["aggregated_apis", j, "service"])
+      continue
+    }
+
+    if (ck == "pdb-blocks") {
+      if (N["disruption_budgets"] == 0 && missing("disruption")) { pnodata[pt]++; continue }
+      pran[pt]++
+      for (j = 1; j <= N["disruption_budgets"]; j++) if (D["disruption_budgets", j, "disruptions_allowed"] == "0" && D["disruption_budgets", j, "expected_pods"] + 0 > 0)
+        finding(i, "PodDisruptionBudget", D["disruption_budgets", j, "namespace"] "/" D["disruption_budgets", j, "name"], "0 disruptions allowed across " D["disruption_budgets", j, "expected_pods"] " pods")
+      continue
+    }
+
+    if (ck == "single-node") {
+      if (N["nodes"] == 0) { pnodata[pt]++; continue }
+      pran[pt]++
+      if (N["nodes"] == 1) finding(i, "Node", D["nodes", 1, "name"], "the only node; workloads on it: " N["workloads"])
+      continue
+    }
+
+    if (ck == "single-replica") {
+      if (N["workloads"] == 0) { pnodata[pt]++; continue }
+      pran[pt]++
+      if (N["nodes"] == 1) continue          # one node: the single-node row says it once
+      for (j = 1; j <= N["workloads"]; j++) if (D["workloads", j, "replicas"] == "1" && D["workloads", j, "kind"] ~ /^(Deployment|StatefulSet)$/)
+        finding(i, D["workloads", j, "kind"], D["workloads", j, "namespace"] "/" D["workloads", j, "name"], "1 replica", D["workloads", j, "nodes"])
+      continue
+    }
+
+    if (ck == "unmanaged-pods") {
+      if (missing("pods")) { pnodata[pt]++; continue }
+      pran[pt]++
+      for (j = 1; j <= N["unmanaged_pods"]; j++)
+        finding(i, "Pod", D["unmanaged_pods", j, "namespace"] "/" D["unmanaged_pods", j, "name"], "no controller", D["unmanaged_pods", j, "node"])
+      continue
+    }
+
+    if (ck == "webhook-fail-closed") {
+      if (N["admission_webhooks"] == 0 && missing("webhook")) { pnodata[pt]++; continue }
+      pran[pt]++
+      for (j = 1; j <= N["admission_webhooks"]; j++) if (index(" " D["admission_webhooks", j, "failure_policies"] " ", " Fail ") > 0)
+        finding(i, D["admission_webhooks", j, "type"] " webhook", D["admission_webhooks", j, "config"], "failure policy Fail" (D["admission_webhooks", j, "services"] == "" ? "" : "; served by " uniq(D["admission_webhooks", j, "services"])))
+      continue
+    }
+
+    if (ck == "system-pods") {
+      if (missing("pods") || S["health", "pods_total"] == "") { pnodata[pt]++; continue }
+      pran[pt]++
+      if (S["health", "kube_system_pods_not_running"] + 0 > 0) finding(i, "Namespace", "kube-system", "pods not running: " S["health", "kube_system_pods_not_running"])
+      continue
+    }
+
+    printf "U\t%s\t%s\n", R[i, "id"], ck
+  }
+
+  point("APIs and resources", "removed-api-versions", "Removed API versions")
+  point("APIs and resources", "deprecated-api-versions", "Deprecated API versions")
+  point("APIs and resources", "custom-resources", "Custom resources")
+  point("APIs and resources", "deprecated-labels", "Deprecated labels and annotations")
+  point("APIs and resources", "aggregated-apis", "Aggregated APIs")
+  point("Nodes", "system-requirements", "System requirements")
+  point("Nodes", "container-runtime", "Container runtime")
+  point("Nodes", "version-gaps", "Version gaps")
+  point("Nodes", "storage-drivers", "Storage drivers")
+  point("Upgrade safety", "drain-blockers", "Drain blockers")
+  point("Upgrade safety", "drain-capacity", "Drain capacity")
+  point("Upgrade safety", "unmanaged-pods", "Unmanaged pods")
+  point("Upgrade safety", "admission-webhooks", "Admission webhooks")
+  point("Cluster and path", "upgrade-path", "Upgrade path")
+  point("Cluster and path", "control-plane-settings", "Control plane settings")
+  point("Cluster and path", "support-status", "Support status")
+  point("Cluster and path", "cluster-health", "Cluster health")
+  point("Cluster and path", "image-registries", "Image registries")
+}
+AWK
+
+# Turns the F and H lines into the screen text. Rows of one rule are grouped.
+read -r -d '' PLUMB_SHOW_AWK <<'AWK' || true
+function wrap(text, lead,   n, w, i, line, out) {
+  n = split(text, w, " "); line = ""; out = ""
+  for (i = 1; i <= n; i++) {
+    if (line != "" && length(line) + 1 + length(w[i]) > 66) { out = out lead line "\n"; line = w[i] }
+    else line = (line == "" ? w[i] : line " " w[i])
+  }
+  return out lead line "\n"
+}
+function colour(sev) {
+  if (sev == "critical" || sev == "high") return RED
+  if (sev == "medium") return GOLD
+  return GREY
+}
+function flush(   k) {
+  if (id == "") return
+  printf "\n  %s%s%-8s%s %s%s%s  %s%s%s\n", B, colour(sev), toupper(sev), R, B, title, R, DIM, id, R
+  if (kind == "H") {
+    printf "%s", wrap("How to check: " how, "           ")
+  } else {
+    for (k = 1; k <= n && k <= 5; k++) printf "           %s%s%s  %s%s%s\n", B, who[k], R, DIM, det[k], R
+    if (n > 5) printf "           %sand %d more, listed in the to-do file%s\n", DIM, n - 5, R
+  }
+  printf "%s", wrap("Fix: " fix, "           ")
+  printf "           %sSource: %s%s%s\n", DIM, src, (basis == "announced" ? "  (pre-release post)" : ""), R
+  id = ""
+}
+BEGIN { FS = "\t" }
+$1 != WANT { next }
+# Backticks mark a command for the HTML report. The terminal leaves them out.
+{ gsub(/`/, "") }
+WANT == "F" {
+  if ($5 != id) { flush(); id = $5; kind = "F"; sev = $3; title = $7; fix = $11; src = $12; basis = $13; n = 0 }
+  n++; who[n] = $8 " " $9
+  if ($8 == "Node" && $15 != "") who[n] = who[n] " (" ($15 == "control-plane" ? "control plane" : $15) ")"
+  det[n] = $10
+  if ($8 != "Node" && $14 != "") det[n] = det[n] "; runs on " $14 ($15 == "" ? "" : " (" ($15 == "control-plane" ? "control plane" : $15) ")")
+  next
+}
+WANT == "H" { flush(); id = $5; kind = "H"; sev = $3; title = $7; how = $8; fix = $9; src = $10; basis = $11; flush() }
+END { flush() }
+AWK
+
+# find_rules "<path given with --rules, or nothing>"  -> sets RULES_FILE
+RULES_FILE=""
+find_rules() {
+  local here="" f=""
+  here="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+  if [ -n "$1" ]; then
+    [ -f "$1" ] || die_fail "The rules file '$1' does not exist."
+    RULES_FILE="$1"; return 0
+  fi
+  for f in "${PLUMB_RULES:-}" "./rules.yaml" "$here/rules.yaml" "$HOME/.plumb/rules.yaml"; do
+    if [ -n "$f" ] && [ -f "$f" ]; then RULES_FILE="$f"; return 0; fi
+  done
+  [ "${2:-}" != "quiet" ] || return 1
+  die_fail "No rules.yaml found. Put it in this folder or beside ${PROG}, or name it: ${PROG} check --local --rules <file>"
+}
+
+# rules_expired  -> true when the rules file carries an expiry date that has passed
+# rules_signature  -> sets RULES_SIGNED for the file in RULES_FILE:
+#   valid      the signature file beside it matches, under RULES_PUBKEY
+#   invalid    there is a signature file and it does not match
+#   unsigned   there is no signature file (a working copy)
+#   unchecked  there is a signature file, but no openssl here to check it
+RULES_SIGNED=""
+rules_signature() {
+  local sig="$RULES_FILE.sig" work=""
+  RULES_SIGNED="unsigned"
+  [ -f "$sig" ] || return 0
+  RULES_SIGNED="unchecked"
+  command -v openssl >/dev/null 2>&1 || return 0
+  work="$(mktemp -d "${TMPDIR:-/tmp}/plumb-sig.XXXXXX")" || return 0
+  printf '%s\n' "$RULES_PUBKEY" > "$work/pub.pem"
+  if openssl base64 -d -in "$sig" -out "$work/sig.bin" 2>/dev/null \
+     && openssl dgst -sha256 -verify "$work/pub.pem" -signature "$work/sig.bin" "$RULES_FILE" >/dev/null 2>&1; then
+    RULES_SIGNED="valid"
+  else
+    RULES_SIGNED="invalid"
+  fi
+  rm -rf "$work"
+}
+
+# rules_must_be_whole  -> stops when the rules file does not match its signature.
+rules_must_be_whole() {
+  rules_signature
+  [ "$RULES_SIGNED" != "invalid" ] || die_fail "'$RULES_FILE' does not match its signature, '$RULES_FILE.sig'. The file was changed after it was signed, or the signature belongs to another file. Nothing was checked. Fetch the rules and their signature again."
+}
+
+rules_expired() {
+  local e=""
+  e="$(rules_value expires_on)"
+  [ -n "$e" ] && [[ "$e" < "$(date '+%Y-%m-%d')" ]]
+}
+
+# rules_value "<key>"  -> one value from the 'rules:' part of the rules file
+rules_value() {
+  awk -v k="$1" '/^rules:/ { on = 1; next } /^[A-Za-z_]+:/ { on = 0 } on && $1 == k ":" { v = $2; gsub(/"/, "", v); print v; exit }' "$RULES_FILE"
+}
+
+# check_local "<folder>" "<run id or nothing>" "<input file or nothing>" "<target or nothing>" "<rules file or nothing>"
+check_local() {
+  local dir="$1" run_id="$2" input="$3" target="$4" res="" answer="" next_v="" full="" from="" to="" fallback=0
+
+  find_rules "$5"
+  rules_must_be_whole
+  if [ -z "$input" ]; then
+    [ -n "$run_id" ] || { one_run "$dir" check; run_id="$ONE_RUN"; }
+    # A local check stays on this machine, so it reads the copy with real names.
+    input="$dir/KEEP-unmasked-$run_id.yaml"
+    if [ ! -f "$input" ]; then
+      input="$dir/UPLOAD-masked-$run_id.yaml"; fallback=1
+      [ -f "$input" ] || die_fail "There is no KEEP-unmasked-$run_id.yaml or UPLOAD-masked-$run_id.yaml in '$dir'. Run '${PROG} collect' first, or name the file with -i."
+    fi
+  else
+    [ -f "$input" ] || die_fail "The file '$input' does not exist."
+  fi
+  input="${input#./}"
+  grep -q '^plumb:' "$input" 2>/dev/null && grep -q '^cluster:' "$input" 2>/dev/null \
+    || die_fail "'$input' is not a file written by ${PROG} collect."
+  full="$(awk '/^cluster:/ { on = 1; next } /^[A-Za-z_]+:/ { on = 0 } on && $1 == "version:" { v = $2; gsub(/"/, "", v); print v; exit }' "$input")"
+  [ -n "$run_id" ] || run_id="$(run_id_in "$(grep -m 1 'run_id:' "$input")")"
+  [ -n "$run_id" ] || run_id="$(run_id_in "${input##*/}")"
+  local re='^v?1\.([0-9]+)'
+  [[ "$full" =~ $re ]] || die_fail "'$input' does not say which Kubernetes version the cluster runs."
+  CUR_VERSION="1.${BASH_REMATCH[1]}"
+  from="$(rules_value supported_from)"; to="$(rules_value supported_to)"
+  [ -n "$from" ] && [ -n "$to" ] || die_fail "'$RULES_FILE' has no supported_from and supported_to."
+  NEWEST_VERSION="$to"
+  if [ "${CUR_VERSION#1.}" -lt "${from#1.}" ]; then
+    die_fail "This cluster is on v${CUR_VERSION}. These rules cover clusters from v${from}. Upgrade to v${from} first."
+  fi
+  if [ "${CUR_VERSION#1.}" -ge "${to#1.}" ]; then
+    die_fail "This cluster is on v${CUR_VERSION}. These rules cover targets up to v${to}, so there is nothing to check yet."
+  fi
+  if [ -z "$target" ]; then
+    if [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
+      die_usage "Say which version to check against: --target ${NEWEST_VERSION}" check
+    fi
+    next_v="1.$(( ${CUR_VERSION#1.} + 1 ))"
+    printf '\n  %sTarget version?%s  Your cluster is on v%s.\n' "$B" "$R" "$CUR_VERSION"
+    printf '    %s%-6s%s next version after yours\n' "$B" "$next_v" "$R"
+    printf '    %s%-6s%s newest in these rules\n' "$B" "$NEWEST_VERSION" "$R"
+    printf '  Type a version: '
+    read -r answer
+    target="$answer"
+  fi
+  set_target "$target" check
+
+  # The result is kept beside your files, so summary can show it again.
+  res="$dir/.plumb-local-${run_id:-local}-to-${TARGET}"
+  ( umask 077; awk -v TARGET="$TARGET" "$PLUMB_CHECK_AWK" "$RULES_FILE" "$input" > "$res" ) \
+    || { rm -f "$res"; die_fail "The check could not read '$input' or '$RULES_FILE'."; }
+  {
+    printf 'M\ttarget\t%s\n' "$TARGET"
+    printf 'M\tinput\t%s\n' "$input"
+    printf 'M\trules_file\t%s\n' "$RULES_FILE"
+    printf 'M\tchecked_at\t%s\n' "$(date '+%Y-%m-%d %H:%M')"
+    printf 'M\tfallback\t%s\n' "$fallback"
+    printf 'M\trules_expires\t%s\n' "$(rules_value expires_on)"
+    printf 'M\trules_signed\t%s\n' "$RULES_SIGNED"
+    if rules_expired; then printf 'M\trules_expired\t1\n'; fi
+  } >> "$res"
+  # The verdict and its counts go into the result too, so anything that
+  # reads the result (summary, the service) uses these and works out nothing.
+  local_verdict "$res"
+  {
+    printf 'M\tverdict\t%s\n' "$VERDICT"
+    printf 'M\tfound_critical\t%s\n' "$V_FOUND_CRIT"
+    printf 'M\tfound_high\t%s\n' "$V_FOUND_HIGH"
+    printf 'M\tby_hand_critical\t%s\n' "$V_HAND_CRIT"
+    printf 'M\tby_hand_high\t%s\n' "$V_HAND_HIGH"
+    printf 'M\tnot_checked\t%s\n' "$V_NOT"
+  } >> "$res"
+  log_event "$dir" "$run_id" localcheck "$TARGET"
+  show_local "$dir" "$res" "Check (local)" 1
+}
+
+# res_value "<result file>" "<key>"
+res_value() { awk -F '\t' -v k="$2" '$1 == "M" && $2 == k { v = $3 } END { printf "%s", v }' "$1"; }
+
+# local_verdict "<result file>"  -> sets VERDICT (blocked, review, clear) and the counts
+VERDICT=""; V_FOUND_CRIT=0; V_FOUND_HIGH=0; V_HAND_CRIT=0; V_HAND_HIGH=0; V_NOT=0
+local_verdict() {
+  V_FOUND_CRIT="$(awk -F '\t' '$1 == "F" && $3 == "critical" { n[$5] = 1 } END { c = 0; for (k in n) c++; print c }' "$1")"
+  V_FOUND_HIGH="$(awk -F '\t' '$1 == "F" && $3 == "high" { n[$5] = 1 } END { c = 0; for (k in n) c++; print c }' "$1")"
+  V_HAND_CRIT="$(awk -F '\t' '$1 == "H" && $3 == "critical" { c++ } END { print c + 0 }' "$1")"
+  V_HAND_HIGH="$(awk -F '\t' '$1 == "H" && $3 == "high" { c++ } END { print c + 0 }' "$1")"
+  V_NOT="$(awk -F '\t' '$1 == "P" && ($5 == "notchecked" || $5 == "nodata") { c++ } END { print c + 0 }' "$1")"
+  if [ $((V_FOUND_CRIT + V_FOUND_HIGH)) -gt 0 ]; then VERDICT="blocked"
+  elif [ $((V_HAND_CRIT + V_HAND_HIGH)) -gt 0 ]; then VERDICT="review"
+  else VERDICT="clear"; fi
+}
+
+# show_verdict  -> prints the verdict block. Uses VERDICT, CUR_VERSION and TARGET.
+show_verdict() {
+  local block="" l1="" l2=""
+  case "$VERDICT" in
+    blocked)
+      block="${BLINK}${BG_RED}  BLOCKED  ${R}"; [ -n "$BG_RED" ] || block="[ BLOCKED ]"
+      l1="Found in your file: ${V_FOUND_CRIT} critical and ${V_FOUND_HIGH} high. Fix these before you upgrade."
+      [ $((V_HAND_CRIT + V_HAND_HIGH)) -eq 0 ] || l2="Also to check by hand: ${V_HAND_CRIT} critical and ${V_HAND_HIGH} high." ;;
+    review)
+      block="${BG_GOLD}  REVIEW NEEDED  ${R}"; [ -n "$BG_GOLD" ] || block="[ REVIEW NEEDED ]"
+      l1="Nothing critical or high was found in your file."
+      l2="To check by hand before you upgrade: ${V_HAND_CRIT} critical and ${V_HAND_HIGH} high." ;;
+    *)
+      block="${BG_GREEN}  NO BLOCKERS FOUND  ${R}"; [ -n "$BG_GREEN" ] || block="[ NO BLOCKERS FOUND ]"
+      l1="Nothing critical or high was found, and nothing critical or high is left to check by hand."
+      l2="This is not a guarantee: it covers what the collected file and the rules table can answer." ;;
+  esac
+  printf '\n  %s   %sv%s %s v%s%s\n' "$block" "$B" "$CUR_VERSION" "$ARROW" "$TARGET" "$R"
+  printf '  %s\n' "$l1"
+  [ -z "$l2" ] || printf '  %s\n' "$l2"
+  if [ -n "$ONLINE_HOST" ]; then
+    printf '  %s%s of 18 points were not checked. The rules table does not cover them yet.%s\n' "$DIM" "$V_NOT" "$R"
+  else
+    printf '  %s%s of 18 points were not checked locally.%s\n' "$DIM" "$V_NOT" "$R"
+  fi
+}
+
+# show_local "<folder>" "<result file>" "<title>" <how>
+#   how   1  a local check, just made        0  a local check, shown again
+#         2  an online check, just fetched   3  an online check, shown again
+#         4  the latest online check, fetched now for summary --remote
+# An online result has the same layout as a local one: the service runs the
+# same check. ONLINE_HOST names the service for the screen; it is empty
+# while a local result is shown.
+ONLINE_HOST=""
+show_local() {
+  local dir="$1" res="$2" title="$3" fresh="$4" todos="" input="" kind="" full="" run_id="" fallback="" online=0 check_id=""
+  local n_find=0 n_hand=0 n_nodes=0 nname="" nrole="" nkube="" nrun="" nos="" nready="" cname="" ccount="" cnote="" xwhat="" sev=""
+  local p_clear=0 p_find=0 p_hand=0 p_none=0 p_nodata=0 p_not=0 group="" last_group="" mark="" note="" unknown="" label="" state="" nf=0 nh=0
+  kind="$(res_value "$res" kind)"; full="$(res_value "$res" current_full)"; run_id="$(res_value "$res" run_id)"
+  input="$(res_value "$res" input)"; fallback="$(res_value "$res" fallback)"
+  CUR_VERSION="$(res_value "$res" current)"; TARGET="$(res_value "$res" target)"
+
+  printf '\n%s%s%s %s%s%s  %s%s %s%s\n' "$B" "$BLUE" "$PROG" "$R" "$DIM" "$VERSION" "$DOT" "$R" "$DIM" "$TAGLINE$R"
+  rule
+  printf '%s%s%s\n' "$B" "$title" "$R"
+  case "$fresh" in
+    2|4) online=1 ;;
+    3) online=1; ONLINE_HOST="${ONLINE_HOST:-the service}" ;;
+    *) ONLINE_HOST="" ;;
+  esac
+  check_id="$(res_value "$res" check_id)"
+  case "$fresh" in
+    1) printf '%s%s This command is real: it reads two files on this machine. Nothing is sent.%s\n\n' "$GOLD" "$WARN_MARK" "$R"
+       about ;;
+    2) printf '%s%s This command is real: %s checked your masked file. Only the request was sent; the result was fetched.%s\n\n' "$GOLD" "$WARN_MARK" "${ONLINE_HOST:-the service}" "$R"
+       about ;;
+    3) printf '%s%s The saved result of an online check, read from this machine. Nothing is sent.%s\n' "$GOLD" "$WARN_MARK" "$R" ;;
+    4) printf '%s%s This command is real: it fetched the latest check of this run from %s. Nothing is saved.%s\n' "$GOLD" "$WARN_MARK" "${ONLINE_HOST:-the service}" "$R" ;;
+    *) printf '%s%s The saved result of a local check, read from this machine. Nothing is sent.%s\n' "$GOLD" "$WARN_MARK" "$R" ;;
+  esac
+  local_verdict "$res"
+  case "$fresh" in 0|3|4) show_verdict ;; esac
+
+  section "Your question"
+  kv "Run ID" "${B}${run_id:-unknown}${R}"
+  [ -z "$check_id" ] || kv "Check ID" "$check_id"
+  if [ "$online" -eq 1 ]; then kv "File" "$input  ${DIM}(the copy the service holds)${R}"; else kv "File" "$input"; fi
+  if [ "$kind" = "unmasked" ]; then kv "Names" "unmasked ${DIM}(real names)${R}"; else kv "Names" "masked ${DIM}(placeholders)${R}"; fi
+  kv "Current" "v${CUR_VERSION}  ${DIM}${full}, read from the file${R}"
+  kv "Target" "${B}v${TARGET}${R}"
+  kv "Path" "$(path_to "$TARGET")  ${DIM}($(steps_to "$TARGET"))${R}"
+  kv "Rules" "$(res_value "$res" rules_file)  ${DIM}version $(res_value "$res" rules_version), $(res_value "$res" rules_rows) rows${R}"
+  # Whether the rules were signed is shown for a local check: those are the
+  # customer's own copy of the rules. An online check uses the service's.
+  if [ "$online" -eq 0 ]; then
+    case "$(res_value "$res" rules_signed)" in
+      valid)     kv "Signature" "${GREEN}valid${R}  ${DIM}these rules are as Plumb signed them${R}" ;;
+      unsigned)  warn "These rules carry no signature (no rules.yaml.sig beside them), so ${PROG} cannot confirm they are unchanged." ;;
+      unchecked) warn "The signature of these rules was not checked: openssl was not found on this machine." ;;
+    esac
+  fi
+  kv "Checked" "$(res_value "$res" checked_at)"
+  if [ "$(res_value "$res" rules_expired)" = "1" ]; then
+    warn "These rules expired on $(res_value "$res" rules_expires). Newer Kubernetes changes may be missing. Run '${PROG} rules update'."
+  fi
+  if [ "$fallback" = "1" ]; then
+    warn "KEEP-unmasked-${run_id}.yaml is not in this folder, so the masked file was read. Names below are placeholders."
+  fi
+
+  section "What was checked"
+  n_nodes="$(res_value "$res" nodes)"
+  kv "Nodes" "${n_nodes:-0}"
+  if [ "${n_nodes:-0}" -le 10 ]; then
+    while IFS=$'\t' read -r _ nname nrole nkube nrun nos nready _; do
+      [ "$nrole" != "-" ] || nrole="role not collected; run collect again to add it"
+      [ "$nrole" != "control-plane" ] || nrole="control plane"
+      [ "$nready" = "True" ] && nready="Ready" || nready="${RED}not Ready${R}"
+      printf '    %s%s%s  %s%s%s\n' "$B" "$nname" "$R" "$DIM" "$nrole" "$R"
+      printf '      kubelet %s  %s  %s  %s\n' "$nkube" "${nrun:-runtime unknown}" "$nos" "$nready"
+    done < <(grep '^N' "$res")
+  else
+    grep '^N' "$res" | awk -F '\t' '{ r = ($3 == "-" ? "role not collected" : ($3 == "control-plane" ? "control plane" : $3)); k = r "  kubelet " $4 "  " $5; n[k]++ } END { for (k in n) printf "    %3d x  %s\n", n[k], k }' | sort -k3
+  fi
+  while IFS=$'\t' read -r _ cname ccount cnote; do
+    kv "$cname" "$ccount${cnote:+  ${DIM}($cnote)${R}}"
+  done < <(grep '^C' "$res")
+  if grep -q '^X' "$res"; then
+    while IFS=$'\t' read -r _ xwhat _; do warn "Not collected: $xwhat"; done < <(grep '^X' "$res")
+  else
+    kv "Not collected" "nothing was refused"
+  fi
+
+  section "The 18-point pre-flight check"
+  while IFS=$'\t' read -r _ group _ label state nf nh; do
+    if [ "$group" != "$last_group" ]; then printf '  %s%s%s\n' "$GREY" "$group" "$R"; last_group="$group"; fi
+    case "$state" in
+      findings)   mark="${RED}${B}x${R}"; note="${nf} finding(s)"; [ "$nh" -gt 0 ] && note="$note, ${nh} to check by hand"; p_find=$((p_find + 1)) ;;
+      byhand)     mark="${GOLD}?${R}"; note="${nh} to check by hand"; p_hand=$((p_hand + 1)) ;;
+      clear)      mark="${GREEN}${OK_MARK}${R}"; note="nothing found"; p_clear=$((p_clear + 1)) ;;
+      none)       mark="${GREEN}${OK_MARK}${R}"; note="no rule applies on this path"; p_none=$((p_none + 1)) ;;
+      nodata)     mark="${GOLD}-${R}"; note="not checked: collect could not read this"; p_nodata=$((p_nodata + 1)) ;;
+      *)          mark="${GREY}-${R}"; note="${DIM}not checked locally${R}"; [ "$online" -eq 0 ] || note="${DIM}not checked yet${R}"; p_not=$((p_not + 1)) ;;
+    esac
+    printf '    %s %-34s %s\n' "$mark" "$label" "$note"
+  done < <(grep '^P' "$res")
+
+  n_find="$(awk -F '\t' '$1 == "F" { n[$5] = 1 } END { c = 0; for (k in n) c++; print c }' "$res")"
+  n_hand="$(grep -c '^H' "$res")"
+  if [ "$n_find" -gt 0 ]; then
+    section "Found in your file"
+    grep '^F' "$res" | sort -t "$(printf '\t')" -s -k2,2n -k5,5 \
+      | awk -v WANT=F -v B="$B" -v R="$R" -v DIM="$DIM" -v RED="$RED" -v GOLD="$GOLD" -v GREY="$GREY" "$PLUMB_SHOW_AWK"
+  fi
+  if [ "$n_hand" -gt 0 ]; then
+    section "Check by hand"
+    info "The collected file cannot answer these. They apply on this path."
+    grep '^H' "$res" | sort -t "$(printf '\t')" -s -k2,2n \
+      | awk -v WANT=H -v B="$B" -v R="$R" -v DIM="$DIM" -v RED="$RED" -v GOLD="$GOLD" -v GREY="$GREY" "$PLUMB_SHOW_AWK"
+  fi
+  unknown="$(awk -F '\t' '$1 == "U" { printf "%s%s (%s)", s, $2, $3; s = ", " }' "$res")"
+
+  todos="$dir/todos-${run_id:-local}-to-${TARGET}-local.csv"
+  # An online check's to-do file was fetched from the service, not made here.
+  [ "$online" -eq 0 ] || todos="$dir/todos-${run_id:-online}-to-${TARGET}.csv"
+  [ "$fresh" -ne 1 ] || {
+    printf 'severity,point,rule,release,title,kind,affected,node,role,detail,fix,source,basis\n'
+    { grep '^F' "$res" | sort -t "$(printf '\t')" -s -k2,2n -k5,5; grep '^H' "$res" | sort -t "$(printf '\t')" -s -k2,2n; } | awk -F '\t' '
+      function c(s) { gsub(/"/, "\"\"", s); gsub(/`/, "", s); return "\"" s "\"" }
+      $1 == "F" { print c($3) "," c($4) "," c($5) "," c($6) "," c($7) "," c($8) "," c($9) "," c($14) "," c($15) "," c($10) "," c($11) "," c($12) "," c($13) }
+      $1 == "H" { print c($3) "," c($4) "," c($5) "," c($6) "," c($7) "," c("check by hand") "," c("") "," c("") "," c("") "," c($8) "," c($9) "," c($10) "," c($11) }'
+  } > "$todos" 2>/dev/null || die_fail "Could not write '$todos'."
+  [ "$fresh" -ne 1 ] || chmod 600 "$todos" 2>/dev/null || true
+
+  section "Result"
+  printf '  %s%-18s %-10s %s%s\n' "$GREY" "" "Found" "To check by hand" "$R"
+  for sev in critical high medium low; do
+    printf '  %s%-18s%s %-10s %s\n' "$GREY" "$(printf '%s' "$sev" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')" "$R" \
+      "$(awk -F '\t' -v s="$sev" '$1 == "F" && ($3 == s || (s == "low" && $3 == "info")) { n[$5] = 1 } END { c = 0; for (k in n) c++; print c }' "$res")" \
+      "$(awk -F '\t' -v s="$sev" '$1 == "H" && ($3 == s || (s == "low" && $3 == "info")) { c++ } END { print c + 0 }' "$res")"
+  done
+  kv "Points" "$((p_clear + p_none)) clear, $p_find with findings, $p_hand to check by hand, $((p_not + p_nodata)) not checked"
+  if [ "$fresh" -eq 4 ]; then kv "To-do file" "on the service; fetch it with: ${PROG} download ${run_id}"
+  elif [ -f "$todos" ]; then kv "To-do file" "${todos#./}"; fi
+  [ -z "$unknown" ] || warn "These rows name a check this version of ${PROG} does not know, and were skipped: $unknown"
+  printf '\n'; rule
+  show_verdict
+  printf '\n'
+  if [ "$online" -eq 1 ]; then
+    info "An online check covers what the masked file and the rules table can answer."
+    info "It is the same check as 'check --local'. Add-ons are not checked yet."
+    info "Names are placeholders. Put your real names back with '${PROG} unmask'."
+    info "The HTML report of this check: ${PROG} download ${run_id} --dir <folder to save in>"
+  else
+    info "A local check covers what the collected file and the rules table can answer."
+    info "It does not check add-ons, and it does not use a run."
+  fi
+  if [ "$kind" = "unmasked" ]; then
+    warn "This result and the to-do file contain real names. Do not send them outside your organisation."
+  fi
+  if [ "$fresh" -eq 1 ] || [ "$fresh" -eq 2 ]; then
+    if [ "$kind" = "masked" ] && [ -f "$dir/KEEP-reference-$run_id.yaml" ] && [ -f "$todos" ] \
+       && grep -q -E '[a-z]+-[0-9]{4}' "$todos" 2>/dev/null; then
+      next "${PROG} unmask -r KEEP-reference-$run_id.yaml -i ${todos##*/}"
+    else
+      next "${PROG} summary ${run_id}   ${DIM}shows this result again${R}"
+    fi
+  else
+    printf '\n'
+  fi
+}
+
+# ---------------------------------------------------------------- rules
+
+# rules_status "<rules file given, or nothing>"   (real: reads the file on this machine)
+rules_status() {
+  local from="" to="" last="" rows=0 hand=0 exp="" where=""
+  printf '\n%s%s%s %s%s%s  %s%s %s%s\n' "$B" "$BLUE" "$PROG" "$R" "$DIM" "$VERSION" "$DOT" "$R" "$DIM" "$TAGLINE$R"
+  rule
+  printf '%sRules%s\n' "$B" "$R"
+  printf '%s%s This command is real: it reads the rules file on this machine. Nothing is sent.%s\n' "$GOLD" "$WARN_MARK" "$R"
+  if ! find_rules "$1" quiet; then
+    section "Installed rules"
+    warn "No rules.yaml was found in this folder, beside ${PROG}, or in ~/.plumb."
+    info "The rules table is what a local check (${PROG} check --local) reads."
+    next "${PROG} rules update"
+    return 0
+  fi
+  from="$(rules_value supported_from)"; to="$(rules_value supported_to)"
+  rows="$(grep -c '^  - id:' "$RULES_FILE")"
+  hand="$(grep -c '^    check: "manual"' "$RULES_FILE")"
+  exp="$(rules_value expires_on)"
+  case "$RULES_FILE" in
+    ./rules.yaml)           where="this folder" ;;
+    "$HOME/.plumb/"*)       where="the .plumb folder in your home" ;;
+    *)                      where="$(dirname "$RULES_FILE")" ;;
+  esac
+  [ -z "$to" ] || last="1.$(( ${to#1.} - 1 ))"
+  section "Installed rules"
+  kv "File" "$RULES_FILE  ${DIM}(${where})${R}"
+  kv "Version" "${B}$(rules_value version)${R}"
+  kv "Released" "$(rules_value released_on)"
+  if [ -z "$exp" ]; then kv "Expires" "${DIM}no expiry date in this file${R}"
+  elif rules_expired; then kv "Expires" "${RED}${B}${exp}  expired${R}"
+  else kv "Expires" "${exp}  ${GREEN}valid${R}"; fi
+  kv "Clusters on" "v${from} to v${last}"
+  kv "Targets" "v1.$(( ${from#1.} + 1 )) to v${to}"
+  kv "Rows" "${rows}  ${DIM}($((rows - hand)) checked automatically, ${hand} to check by hand)${R}"
+  kv "Format" "$(rules_value format)"
+  rules_signature
+  case "$RULES_SIGNED" in
+    valid)     kv "Signature" "${GREEN}valid${R}  ${DIM}unchanged since Plumb signed it${R}" ;;
+    invalid)   kv "Signature" "${RED}${B}does not match${R}  ${DIM}${RULES_FILE}.sig${R}" ;;
+    unchecked) kv "Signature" "not checked  ${DIM}openssl was not found on this machine${R}" ;;
+    *)         kv "Signature" "none  ${DIM}a working copy; a released copy comes with rules.yaml.sig${R}" ;;
+  esac
+  printf '\n'; rule
+  if [ "$RULES_SIGNED" = "invalid" ]; then
+    warn "This file was changed after it was signed, or the signature belongs to another file."
+    info "A local check refuses it. Fetch the rules and their signature again."
+    printf '\n'
+  elif [ -n "$exp" ] && rules_expired; then
+    warn "These rules have expired. A local check still runs, with a warning."
+    next "${PROG} rules update"
+  else
+    okline "These rules are ready for: ${PROG} check --local --target <version>"
+    printf '\n'
+  fi
+}
+
+# rules_update_real "<output file or folder, or nothing>"
+# The real update: asks the service which rules it uses, fetches that table
+# and its signature, and installs them only when the signature is valid under
+# RULES_PUBKEY. Rules that are unsigned, changed or cannot be checked are
+# never installed, and the rules already on this machine are then left alone.
+rules_update_real() {
+  local out="$1" dest="$HOME/.plumb/rules.yaml" work="" reply="" version="" had="none" message="" rows=0 exp="" first=""
+  if [ -n "$out" ]; then
+    if [ -d "$out" ]; then dest="${out%/}/rules.yaml"; else dest="$out"; fi
+    [ -d "$(dirname "$dest")" ] || die_fail "The folder '$(dirname "$dest")' does not exist."
+    if [ -s "$dest" ] && [ "$FORCE" -eq 0 ]; then
+      die_fail "'$dest' already exists and is not empty. Move it away, or add --force to replace it."
+    fi
+  fi
+  banner_real "Rules update" "it fetches the service's rules and their signature. Nothing about your cluster is sent."
+  command -v openssl >/dev/null 2>&1 || die_fail "openssl was not found on this machine. It is needed to check the signature of the rules, so nothing was fetched or changed."
+  if [ -s "$dest" ]; then RULES_FILE="$dest"; had="$(rules_value version)"; [ -n "$had" ] || had="unknown"; fi
+
+  section "Signing in"
+  kv "Service" "$(host_of "$CFG_ADDRESS")"
+  kv "API key" "$(hidden_key "$CFG_KEY")"
+  service_token || die_fail "${TOKEN_WHY} Nothing was changed."
+  okline "Asking for a transaction token  ${DIM}received${R}"
+
+  work="$(mktemp -d "${TMPDIR:-/tmp}/plumb-rules.XXXXXX")" || die_fail "Cannot make a temporary folder."
+  reply="$work/reply"
+  section "Rules"
+  kv "On this machine" "$had  ${DIM}${dest}${R}"
+  service_call GET "/rules/current" "$reply" || true
+  if [ "$SEND_CODE" != "200" ]; then
+    message="$(reply_text "$reply" message)"; rm -rf "$work"
+    [ -n "$SEND_CODE" ] || die_fail "Could not reach $(host_of "$CFG_ADDRESS"). Nothing was changed."
+    die_fail "The service answered ${SEND_CODE} when asked for its rules. ${message:-} Nothing was changed."
+  fi
+  version="$(reply_text "$reply" version)"
+  case "$version" in
+    [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]*) ;;
+    *) rm -rf "$work"; die_fail "The service did not say which rules version it uses. Nothing was changed." ;;
+  esac
+  case "$version" in *[!0-9a-z.]*) rm -rf "$work"; die_fail "The service named a rules version that is not allowed. Nothing was changed." ;; esac
+  kv "On the service" "${B}${version}${R}"
+  if ! reply_true "$reply" signed; then
+    rm -rf "$work"
+    die_fail "The service's rules, version ${version}, carry no signature, so they cannot be checked. Nothing was changed."
+  fi
+  if [ "$had" = "$version" ] && [ "$FORCE" -eq 0 ] && [ -z "$out" ]; then
+    RULES_FILE="$dest"; rules_signature
+    if [ "$RULES_SIGNED" = "valid" ]; then
+      rm -rf "$work"
+      printf '\n'; rule
+      okline "You already have version ${version}, and its signature is valid. Nothing was fetched."
+      info "To fetch it again anyway: ${PROG} rules update --force"
+      printf '\n'
+      return 0
+    fi
+  fi
+
+  service_call GET "/rules/table?version=$version" "$work/rules.yaml" || true
+  if [ "$SEND_CODE" != "200" ]; then
+    message="$(reply_text "$work/rules.yaml" message)"; rm -rf "$work"
+    die_fail "The service answered ${SEND_CODE:-nothing} for the rules table. ${message:-} Nothing was changed."
+  fi
+  okline "Downloaded rules.yaml"
+  service_call GET "/rules/signature?version=$version" "$work/rules.yaml.sig" || true
+  if [ "$SEND_CODE" != "200" ]; then
+    message="$(reply_text "$work/rules.yaml.sig" message)"; rm -rf "$work"
+    die_fail "The service answered ${SEND_CODE:-nothing} for the signature. ${message:-} Nothing was changed."
+  fi
+  okline "Downloaded rules.yaml.sig"
+  RULES_FILE="$work/rules.yaml"; rules_signature
+  if [ "$RULES_SIGNED" != "valid" ]; then
+    rm -rf "$work"
+    die_fail "The downloaded rules do not match their signature, so they were not installed. Your rules were not changed. Try again; if it happens again, tell Plumb."
+  fi
+  okline "The signature is valid  ${DIM}unchanged since Plumb signed it${R}"
+  rows="$(grep -c '^  - id:' "$work/rules.yaml")"
+  if [ "$(rules_value version)" != "$version" ] || [ "${rows:-0}" -eq 0 ]; then
+    rm -rf "$work"
+    die_fail "The downloaded file is signed, but it is not rules version ${version}. Nothing was changed."
+  fi
+  exp="$(rules_value expires_on)"
+
+  section "Saving"
+  if [ -z "$out" ] && [ ! -d "$HOME/.plumb" ]; then ( umask 077; mkdir -p "$HOME/.plumb" ) || { rm -rf "$work"; die_fail "Could not make the folder '$HOME/.plumb'."; }; fi
+  # The signature goes first: a table without its signature would run with only a warning.
+  if ! cp "$work/rules.yaml.sig" "$dest.sig.part" 2>/dev/null || ! cp "$work/rules.yaml" "$dest.part" 2>/dev/null; then
+    rm -f "$dest.sig.part" "$dest.part"; rm -rf "$work"
+    die_fail "Could not write in '$(dirname "$dest")'. Nothing was changed."
+  fi
+  if ! mv -f "$dest.sig.part" "$dest.sig" || ! mv -f "$dest.part" "$dest"; then
+    rm -f "$dest.sig.part" "$dest.part"; rm -rf "$work"
+    die_fail "Could not replace '$dest'. Check it with: ${PROG} rules status --rules $dest"
+  fi
+  rm -rf "$work"
+  okline "$dest"
+  okline "$dest.sig"
+  kv "Version" "${B}${version}${R}  ${DIM}(was: ${had})${R}"
+  kv "Rows" "$rows"
+  [ -z "$exp" ] || kv "Expires" "$exp"
+  printf '\n'; rule
+  if [ -n "$out" ]; then
+    okline "Saved. Carry both files to the machine that runs the check, and keep them side by side."
+    next "${PROG} check --local --target <version> --rules $dest"
+    return 0
+  fi
+  okline "Rules version ${version} are installed."
+  RULES_FILE=""
+  if find_rules "" quiet; then first="$RULES_FILE"; fi
+  if [ -n "$first" ] && [ "$first" != "$dest" ]; then
+    warn "A local check run here reads '$first' first, not the rules just saved."
+    info "To use the new ones: ${PROG} check --local --target <version> --rules $dest"
+    printf '\n'
+  else
+    next "${PROG} rules status"
+  fi
+}
+
+# rules_update "<output file, or nothing>" "<rules file given, or nothing>"
+# Real when 'configure' has saved an address and a key; otherwise the echo below.
+rules_update() {
+  local out="$1" have="none installed" dest="$HOME/.plumb/rules.yaml" sample="2027.01.05"
+  load_config
+  if [ -n "$CFG_ADDRESS" ] && [ -n "$CFG_KEY" ]; then
+    rules_update_real "$out"
+    return 0
+  fi
+  need_config "rules"
+  if find_rules "$2" quiet; then have="$(rules_value version)"; fi
+  [ -z "$out" ] || dest="$out"
+  if [ -n "$out" ] && [ -s "$out" ] && [ "$FORCE" -eq 0 ]; then
+    die_fail "'$out' already exists and is not empty. Move it away, or add --force to replace it."
+  fi
+  banner "Rules update"
+  about
+
+  section "Signing in"
+  kv "Service" "$(host_of "$CFG_ADDRESS")"
+  kv "API key" "$(hidden_key "$CFG_KEY")"
+  step "Exchanging the API key for a short-lived download slot" 8 "valid for 10 minutes ${DIM}(sample)${R}"
+  step "Checking that your plan includes offline mode" 6 "yes ${DIM}(sample)${R}"
+
+  section "Rules"
+  kv "Installed" "$have"
+  step "Looking for newer rules" 8 "version ${sample} ${DIM}(sample)${R}"
+  step "Downloading rules.yaml" 10 "31 rows ${DIM}(sample)${R}"
+  step "Checking the signature" 8 "signed by ${COMPANY} ${DIM}(sample)${R}"
+
+  section "Saving"
+  if [ -n "$out" ]; then
+    if [ -n "$RULES_FILE" ] && [ -f "$RULES_FILE" ]; then
+      cp "$RULES_FILE" "$out" 2>/dev/null || die_fail "Could not write '$out'."
+      okline "$out  ${DIM}a copy of your installed rules, version ${have}${R}"
+    else
+      : > "$out" 2>/dev/null || die_fail "Could not write '$out'."
+      okline "$out  ${DIM}blank, because no rules are installed${R}"
+    fi
+    info "Echo build: nothing was downloaded. Copy this file to the machine that runs the check."
+  else
+    info "Would save to: $dest"
+    warn "Echo build: nothing was downloaded, and your rules.yaml was not changed."
+  fi
+  printf '\n'; rule
+  okline "Rules are up to date ${DIM}(sample)${R}"
+  next "${PROG} rules status"
+}
+
+cmd_rules() {
+  local action="status" out="" rules="" seen=0
+  FORCE=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      status|update)
+        [ "$seen" -eq 0 ] || die_usage "Give one action: status or update." rules
+        action="$1"; seen=1; shift ;;
+      -o|--output)  need_value "$1" $# rules; out="$2"; shift 2 ;;
+      --output=*)   out="${1#*=}"; shift ;;
+      --rules)      need_value "$1" $# rules; rules="$2"; shift 2 ;;
+      --rules=*)    rules="${1#*=}"; shift ;;
+      -f|--force)   FORCE=1; shift ;;
+      -h|--help)    usage_rules; exit "$EXIT_OK" ;;
+      -u|--update)  die_usage "Write it as a word: ${PROG} rules update" rules ;;
+      -*)           die_usage "rules does not know the option '$1'." rules ;;
+      *)            die_usage "rules does not know '$1'. Use: ${PROG} rules status, or ${PROG} rules update." rules ;;
+    esac
+  done
+  if [ "$action" = "status" ]; then
+    [ -z "$out" ] || die_usage "--output belongs to: ${PROG} rules update" rules
+    rules_status "$rules"
+  else
+    rules_update "$out" "$rules"
+  fi
+}
+
+# fetch_check_file "<run id>" "<check id>" "<todos, result or report>" "<file to write>"
+# Fetches one file of a check from the service, with the token in TOKEN.
+# Control characters are taken out, so nothing in it can change the screen.
+# Returns 1, with REMOTE_WHY set, when it could not be fetched.
+fetch_check_file() {
+  local raw="" message=""
+  REMOTE_WHY=""
+  raw="$(mktemp "${TMPDIR:-/tmp}/plumb-reply.XXXXXX")" || { REMOTE_WHY="Cannot make a temporary file."; return 1; }
+  service_call GET "/runs/$1/checks/$2/files/$3" "$raw" || true
+  if [ "$SEND_CODE" != "200" ]; then
+    message="$(reply_text "$raw" message)"
+    rm -f "$raw"
+    REMOTE_WHY="The service answered ${SEND_CODE:-nothing} for the $3 file. ${message:-}"
+    return 1
+  fi
+  ( umask 077; LC_ALL=C tr -d '\000-\010\013-\037\177' < "$raw" > "$4" ) || { rm -f "$raw"; REMOTE_WHY="Could not write '$4'."; return 1; }
+  rm -f "$raw"
+  return 0
+}
+
+# check_online "<folder>" "<run id>" "<target or nothing>"
+# The real online check. The service runs the same check as 'check --local',
+# on the masked file it already holds, with its own copy of the rules.
+#   1. the key is traded for a transaction token
+#   2. the check is asked for; the service answers when it is done
+#   3. the result and the to-do file are fetched and kept in the folder
+# Nothing about the cluster is sent: the masked file was sent by 'upload'.
+check_online() {
+  local dir="$1" run_id="$2" target="$3" host="" reply="" code="" message="" check_id="" res="" todos="" answer=""
+  local tre='^v?(1\.[0-9]+)$' cre='^CHK-[A-Z0-9]{4}-[A-Z0-9]{4}$'
+  host="$(host_of "$CFG_ADDRESS")"
+  if [ -z "$target" ]; then
+    if [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
+      die_usage "Say which version to check against, for example: --target 1.35" check
+    fi
+    printf '\n  %sTarget version?%s  Type the version you want to go to, such as 1.35: ' "$B" "$R"
+    read -r answer
+    target="$answer"
+  fi
+  [[ "$target" =~ $tre ]] || die_usage "'$target' is not a Kubernetes version. Write it like 1.35." check
+  target="${BASH_REMATCH[1]}"
+
+  banner_real "Check" "it asks ${host} to check run ${run_id} against v${target}. Your masked file is already there; only the request is sent."
+  printf '\n'
+  about
+
+  section "Your question"
+  kv "Run ID" "${B}${run_id}${R}"
+  kv "Target" "${B}v${target}${R}"
+  kv "Checks" "The pre-flight points the rules table covers"
+  info "The same check as '${PROG} check --local', run on the masked file."
+
+  section "Destination"
+  kv "Service" "$host  ${DIM}encrypted in transit${R}"
+  kv "Key" "$(hidden_key "$CFG_KEY")"
+
+  section "Checking"
+  say_start "Asking for a transaction token"
+  if ! service_token; then
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    die_fail "$TOKEN_WHY No transaction token, so nothing was checked. See '${PROG} configure --show'."
+  fi
+  say_done "Asking for a transaction token" "received; valid for one hour, kept in memory only"
+
+  reply="$(mktemp "${TMPDIR:-/tmp}/plumb-reply.XXXXXX")" || die_fail "Cannot make a temporary file."
+  say_start "Asking ${host} to check the run"
+  service_call POST "/runs/$run_id/checks?target=$target" "$reply" || true
+  code="$SEND_CODE"
+  check_id="$(reply_text "$reply" check_id)"
+  if [ "$code" != "200" ] || ! [[ "$check_id" =~ $cre ]]; then
+    TOKEN=""
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    message="$(reply_text "$reply" message)"
+    rm -f "$reply"
+    case "$code" in
+      "")      die_fail "The service did not answer. See whether a check was made: ${PROG} list ${run_id}" ;;
+      200)     die_fail "The service answered, but sent no check ID. See whether a check was made: ${PROG} list ${run_id}" ;;
+      401|403) die_fail "The service refused the check (answer $code). ${message:-The transaction token or the key was not accepted.}" ;;
+      404)     if [ "$message" = "Not Found" ]; then die_fail "The service has no online check yet (answer 404). It may be an older deploy. On this machine: ${PROG} check ${run_id} --target ${target} --local"; fi
+               die_fail "The service has no run ${run_id} for your account. Send it first: ${PROG} upload ${run_id}" ;;
+      *)       die_fail "${message:-The service answered $code.} Nothing was checked." ;;
+    esac
+  fi
+  rm -f "$reply"
+  say_done "Asking ${host} to check the run" "done; check ID ${check_id}"
+
+  res="$dir/.plumb-online-${run_id}-to-${target}"
+  todos="$dir/todos-${run_id}-to-${target}.csv"
+  say_start "Fetching the result"
+  if ! fetch_check_file "$run_id" "$check_id" result "$res"; then
+    TOKEN=""; rm -f "$res"
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    die_fail "The check was made (${check_id}), but its result could not be fetched. $REMOTE_WHY See it with: ${PROG} list ${run_id}"
+  fi
+  if [ "$(res_value "$res" target)" != "$target" ] || [ -z "$(res_value "$res" verdict)" ]; then
+    TOKEN=""; rm -f "$res"
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    die_fail "The check was made (${check_id}), but the service sent a result this version of ${PROG} cannot read."
+  fi
+  say_done "Fetching the result" "kept in this folder"
+  say_start "Fetching the to-do file"
+  if fetch_check_file "$run_id" "$check_id" todos "$todos"; then
+    say_done "Fetching the to-do file" "${todos#./}"
+  else
+    rm -f "$todos"
+    say_skip "Fetching the to-do file" "$REMOTE_WHY"
+  fi
+  TOKEN=""
+
+  log_event "$dir" "$run_id" onlinecheck "$target" "$check_id"
+  ONLINE_HOST="$host"
+  show_local "$dir" "$res" "Check (online)" 2
+}
+
+cmd_check() {
+  local dir="." dir_given=0 want="" target="" wait=0 run_id="" answer="" next_v="" local_mode=0 rules="" input="" not_uploaded=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -t|--target)  need_value "$1" $# check; target="$2"; shift 2 ;;
+      --target=*)   target="${1#*=}"; shift ;;
+      -d|--dir)     need_value "$1" $# check; dir="$2"; dir_given=1; shift 2 ;;
+      --dir=*)      dir="${1#*=}"; dir_given=1; shift ;;
+      --wait)       wait=1; shift ;;
+      --local)      local_mode=1; shift ;;
+      --rules)      need_value "$1" $# check; rules="$2"; shift 2 ;;
+      --rules=*)    rules="${1#*=}"; shift ;;
+      -i|--input)   need_value "$1" $# check; input="$2"; shift 2 ;;
+      --input=*)    input="${1#*=}"; shift ;;
+      -y|--yes)     ASSUME_YES=1; shift ;;
+      -h|--help)    usage_check; exit "$EXIT_OK" ;;
+      -*)           die_usage "check does not know the option '$1'." check ;;
+      *)
+        [ -z "$want" ] || die_usage "check takes one run ID, and got a second: '$1'." check
+        want="$1"; shift ;;
+    esac
+  done
+  dir="${dir%/}"; [ -n "$dir" ] || dir="/"
+  [ -d "$dir" ] || die_fail "The folder '$dir' does not exist."
+  if [ "$local_mode" -eq 0 ] && { [ -n "$rules" ] || [ -n "$input" ]; }; then
+    die_usage "--rules and --input belong to a local check. Add --local." check
+  fi
+  if [ -n "$want" ]; then
+    is_run_id "$want" || die_usage "'$want' is not a run ID. A run ID looks like PLB-7K3Q-9F2A. Run '${PROG} list' to see yours." check
+    run_id="$want"
+  fi
+  if [ "$local_mode" -eq 1 ]; then
+    [ "$wait" -eq 0 ] || die_usage "--wait belongs to a remote check. A local check answers at once." check
+    [ -z "$want" ] || [ -z "$input" ] || die_usage "Give a run ID or --input, not both." check
+    check_local "$dir" "$run_id" "$input" "$target" "$rules"
+    [ "$VERDICT" != "blocked" ] || exit "$EXIT_BLOCKED"
+    return 0
+  fi
+  # Set up with 'configure': the online check is real. Not set up: an echo.
+  # The service makes an online check from the file it holds, so no folder
+  # is read: -d belongs to a local check.
+  load_config
+  if [ -n "$CFG_ADDRESS" ] && [ -n "$CFG_KEY" ]; then
+    [ "$dir_given" -eq 0 ] || die_usage "An online check is made by the service and reads no folder, so it takes no -d. Leave -d out, or add --local to check on this machine." check
+    if [ -z "$run_id" ]; then
+      one_run "." check; run_id="$ONE_RUN"
+    fi
+    check_online "." "$run_id" "$target"
+    [ "$VERDICT" != "blocked" ] || exit "$EXIT_BLOCKED"
+    return 0
+  fi
+  if [ -z "$run_id" ]; then
+    one_run "$dir" check; run_id="$ONE_RUN"
+  fi
+  if [ -z "$(log_field "$dir" "$run_id" uploaded 3)" ]; then
+    # Echo build: carry on as if it had been uploaded, and say so. The real
+    # build stops here: an online check needs the masked file on our side.
+    not_uploaded=1
+  fi
+
+  # The target is required. In a terminal, plumb asks for it.
+  if [ -z "$target" ]; then
+    if [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
+      die_usage "Say which version to check against: --target ${NEWEST_VERSION}" check
+    fi
+    next_v="1.$(( ${CUR_VERSION#1.} + 1 ))"
+    printf '\n  %sTarget version?%s  Your cluster is on v%s.\n' "$B" "$R" "$CUR_VERSION"
+    printf '    %s%-6s%s next version after yours\n' "$B" "$next_v" "$R"
+    printf '    %s%-6s%s newest supported\n' "$B" "$NEWEST_VERSION" "$R"
+    printf '  Type a version: '
+    read -r answer
+    target="$answer"
+  fi
+  set_target "$target" check
+  need_config check
+
+  banner "Check"
+  if [ "$not_uploaded" -eq 1 ]; then
+    warn "Echo build: run $run_id has not been uploaded. The real service needs '${PROG} upload $run_id' first; this echo carries on with sample data."
+    info "To check on this machine instead, with real results: ${PROG} check $run_id --target $TARGET --local"
+    log_event "$dir" "$run_id" uploaded "$run_id" ""
+  fi
+  about
+
+  section "Your question"
+  kv "Run ID" "${B}${run_id}${R}"
+  kv "Current" "v${CUR_VERSION}  ${DIM}read from your upload (sample)${R}"
+  kv "Target" "${B}v${TARGET}${R}"
+  kv "Path" "$(path_to "$TARGET")  ${DIM}($(steps_to "$TARGET"))${R}"
+  kv "Checks" "The 18-point pre-flight check"
+  info "This uses one run."
+
+  section "Starting"
+  step "Asking $(host_of "$CFG_ADDRESS") to start the check" 9 "accepted"
+  log_event "$dir" "$run_id" checked "$TARGET" "$(date '+%s')"
+
+  if [ "$wait" -eq 1 ]; then
+    section "Checking (in the background on our side)"
+    collecting "APIs and resources" "5 checks done" 5 \
+      "removed API versions" "deprecated API versions" "custom resources" "labels and annotations" "aggregated APIs"
+    collecting "Nodes" "4 checks done" 5 \
+      "system requirements" "container runtime" "version gaps" "storage drivers"
+    collecting "Upgrade safety" "4 checks done" 5 \
+      "drain blockers" "drain capacity" "unmanaged pods" "admission webhooks"
+    collecting "Cluster and path" "5 checks done" 5 \
+      "upgrade path" "control plane settings" "support status" "cluster health" "image registries"
+    step "Building the report" 8
+    log_event "$dir" "$run_id" ready "$TARGET"
+    printf '\n'; rule
+    okline "Ready. v${CUR_VERSION} ${ARROW} v${TARGET} has been checked."
+    next "${PROG} summary ${run_id}"
+  else
+    printf '\n'; rule
+    okline "Check started. It runs in the background; most finish in minutes."
+    info "Add --wait next time to stay here until it is ready."
+    next "${PROG} status ${run_id}"
+  fi
+}
+
+# ---------------------------------------------------------------- upload
+
+# The two functions below hold the only network commands in this script.
+# Both use curl over https. The key and the token are handed to curl on
+# standard input, never on its command line, so they do not show in the list
+# of running programs.
+
+# safe_for_curl "<text>"  -> true when the text cannot break out of the line
+# it is handed to curl on
+safe_for_curl() {
+  case "$1" in
+    ""|*[[:space:]]*|*\"*|*\\*) return 1 ;;
+  esac
+  return 0
+}
+
+# service_token  -> trades the API key for a transaction token and sets TOKEN.
+# The token is valid for one hour and is kept in memory only.
+# Returns 1, with TOKEN_WHY set, when no token was given.
+TOKEN=""; TOKEN_WHY=""
+service_token() {
+  local address="${CFG_ADDRESS%/}" answer="" code=""
+  TOKEN=""; TOKEN_WHY=""
+  command -v curl >/dev/null 2>&1 || { TOKEN_WHY="curl is not installed. It is needed to reach the service."; return 1; }
+  case "$address" in https://?*) ;; *) TOKEN_WHY="The address must start with https://"; return 1 ;; esac
+  safe_for_curl "$address" || { TOKEN_WHY="The address holds a character that is not allowed."; return 1; }
+  safe_for_curl "$CFG_KEY" || { TOKEN_WHY="The key holds a character that is not allowed."; return 1; }
+  answer="$(mktemp "${TMPDIR:-/tmp}/plumb-token.XXXXXX")" || { TOKEN_WHY="Cannot make a temporary file."; return 1; }
+  code="$(printf 'header = "X-Plumb-Key: %s"\n' "$CFG_KEY" \
+    | curl -sS --max-time 30 -K - -X POST -o "$answer" -w '%{http_code}' "$address/authenticate" 2>/dev/null)" || code=""
+  if [ "$code" = "200" ]; then TOKEN="$(reply_text "$answer" token)"; fi
+  rm -f "$answer"
+  case "$code" in
+    200)     [ -n "$TOKEN" ] || { TOKEN_WHY="The service answered, but sent no transaction token."; return 1; } ;;
+    "")      TOKEN_WHY="Could not reach $(host_of "$address")."; return 1 ;;
+    401|403) TOKEN_WHY="The service did not accept your key."; return 1 ;;
+    *)       TOKEN_WHY="The service answered $code when asked for a transaction token."; return 1 ;;
+  esac
+  return 0
+}
+
+# service_upload "<masked file>" "<reply file>" "<run id>" "<name>" "<note>"
+# Sends the file with the transaction token in TOKEN. The key is not sent.
+# Saves the service's reply in <reply file> and sets SEND_CODE to its status
+# number (200 means it worked; empty means the service was not reached).
+SEND_CODE=""
+service_upload() {
+  local address="${CFG_ADDRESS%/}"
+  SEND_CODE=""
+  safe_for_curl "$TOKEN" || return 1
+  SEND_CODE="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
+    | curl -sS --max-time 120 -K - \
+        -H "Content-Type: text/yaml" \
+        -H "X-Plumb-Run-Id: $3" \
+        -H "X-Plumb-Name: $4" \
+        -H "X-Plumb-Note: $5" \
+        --data-binary "@$1" -o "$2" -w '%{http_code}' "$address/upload" 2>/dev/null)" || SEND_CODE=""
+  [ "$SEND_CODE" = "200" ]
+}
+
+# service_call "<GET or DELETE>" "<path, starting with />" "<reply file>"
+# A call with no file to send, with the transaction token in TOKEN. Saves
+# the service's reply in <reply file> and sets SEND_CODE like service_upload.
+service_call() {
+  local address="${CFG_ADDRESS%/}"
+  SEND_CODE=""
+  safe_for_curl "$TOKEN" || return 1
+  safe_for_curl "$2" || return 1
+  SEND_CODE="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
+    | curl -sS --max-time 60 -K - -X "$1" -o "$3" -w '%{http_code}' "$address$2" 2>/dev/null)" || SEND_CODE=""
+  [ "$SEND_CODE" = "200" ]
+}
+
+# service_runs "<file to fill>" ["<run id>"]
+# Asks the service for the account's runs, or for one run, as tab-separated
+# lines (the layout is described above remote_field). Control characters are
+# taken out before anything is shown, so a name cannot change the screen.
+# Returns 0 when filled; 1, with REMOTE_WHY set, when the service could not
+# be asked; 2 when one run was asked for and the service has none by that ID.
+REMOTE_WHY=""
+service_runs() {
+  local out="$1" id="${2:-}" path="/runs?format=lines" raw="" message=""
+  REMOTE_WHY=""
+  [ -z "$id" ] || path="/runs/$id?format=lines"
+  if ! service_token; then REMOTE_WHY="$TOKEN_WHY"; return 1; fi
+  raw="$(mktemp "${TMPDIR:-/tmp}/plumb-reply.XXXXXX")" || { TOKEN=""; REMOTE_WHY="Cannot make a temporary file."; return 1; }
+  service_call GET "$path" "$raw" || true
+  TOKEN=""
+  if [ "$SEND_CODE" != "200" ]; then
+    message="$(reply_text "$raw" message)"
+    rm -f "$raw"
+    case "$SEND_CODE" in
+      "")      REMOTE_WHY="Could not reach $(host_of "$CFG_ADDRESS")." ;;
+      401|403) REMOTE_WHY="The service refused the request (answer $SEND_CODE). ${message:-The key was not accepted.}" ;;
+      404)     if [ -n "$id" ] && [ "$message" != "Not Found" ]; then return 2; fi
+               REMOTE_WHY="The service has no list of runs (answer 404). It may be an older deploy." ;;
+      *)       REMOTE_WHY="The service answered $SEND_CODE. ${message:-The list was not sent.}" ;;
+    esac
+    return 1
+  fi
+  LC_ALL=C tr -d '\000-\010\013-\037\177' < "$raw" > "$out"
+  rm -f "$raw"
+  if [ "$(head -n 1 "$out")" != "$(printf 'plumb-runs\t1')" ]; then
+    : > "$out"
+    REMOTE_WHY="The service sent a list this version of ${PROG} cannot read."
+    return 1
+  fi
+  return 0
+}
+
+# reply_text "<file>" "<field>" / reply_number "<file>" "<field>"
+# Print one short field of the service's JSON reply. Only the start of the
+# reply is read, where the short fields are; the file content comes after.
+reply_text() {
+  head -c 4000 "$1" 2>/dev/null | tr '\n' ' ' | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+reply_number() {
+  head -c 4000 "$1" 2>/dev/null | tr '\n' ' ' | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'
+}
+
+# reply_true "<file>" "<field>"  -> true when that field of the reply is true
+reply_true() {
+  head -c 4000 "$1" 2>/dev/null | tr '\n' ' ' | grep -q '"'"$2"'"[[:space:]]*:[[:space:]]*true'
+}
+
+# file_sha256 "<file>"  -> prints the file's SHA-256 fingerprint, or nothing
+# when this machine has no tool for it
+file_sha256() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" 2>/dev/null | awk '{ print $1 }'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" 2>/dev/null | awk '{ print $1 }'
+  fi
+}
+
+UPLOAD_MAX_BYTES=4000000    # the service takes about 4 MB in one upload for now
+
+# upload_real "<file>" "<folder>" "<run id>" "<label>" "<name>" "<note>" "<latest>"
+# The real upload. Two calls:
+#   1. the key is traded for a transaction token, valid for one hour
+#   2. the masked file is sent with that token
+upload_real() {
+  local input="$1" dir="$2" run_id="$3" label="$4" name="$5" describe="$6" latest="$7"
+  local host="" size=0 reply="" code="" got="" tenant="" user="" message=""
+  local stored="" again=0 sum_here="" sum_there=""
+  host="$(host_of "$CFG_ADDRESS")"
+
+  printf '\n%s%s%s %s%s%s  %s%s %s%s\n' "$B" "$BLUE" "$PROG" "$R" "$DIM" "$VERSION" "$DOT" "$R" "$DIM" "$TAGLINE$R"
+  rule
+  printf '%sUpload%s\n' "$B" "$R"
+  printf '%s%s This command is real: it sends one masked file to %s. Nothing else leaves this machine.%s\n\n' "$GOLD" "$WARN_MARK" "$host" "$R"
+  about
+
+  section "File"
+  [ -f "$input" ] || die_fail "There is no file '$input'."
+  case "${input##*/}" in
+    KEEP-*|*-unmasked-*) die_fail "'$input' holds real names. It is never sent. Send the UPLOAD-masked file. Nothing was sent." ;;
+  esac
+  grep -q 'marker: "PLUMB-MASKED-FILE"' "$input" \
+    || die_fail "'$input' does not carry the masked marker, so it is not sent. Nothing was sent."
+  size="$(wc -c < "$input" | tr -d ' ')"
+  [ "$size" -le "$UPLOAD_MAX_BYTES" ] \
+    || die_fail "'$input' is $size bytes. The service takes at most $UPLOAD_MAX_BYTES for now. Nothing was sent."
+  okline "$input  ${DIM}${size} bytes${R}"
+  okline "The masked marker is in the file"
+  info "A file without the marker is never sent."
+
+  section "Run"
+  if [ -n "$latest" ]; then
+    kv "Run ID" "${B}${run_id}${R}  ${DIM}the latest of ${FOUND_COUNT} runs here; give a run ID to pick another${R}"
+  else
+    kv "Run ID" "${B}${run_id:-unknown}${R}"
+  fi
+  [ -n "$label" ] && kv "Label" "$label  ${DIM}(stays on this machine)${R}"
+
+  section "Report details, sent with your file"
+  kv "Name" "$name"
+  kv "Note" "${describe:-none}"
+  warn "These two lines are sent exactly as typed. They are not masked,"
+  info "so leave out real system, project or company names."
+
+  section "Destination"
+  kv "Service" "$host  ${DIM}encrypted in transit${R}"
+  kv "Key" "$(hidden_key "$CFG_KEY")"
+  printf '\n'
+  if ! confirm "Send ${input} to ${host}?"; then
+    printf '\n'; info "Nothing was sent."; printf '\n'
+    exit "$EXIT_OK"
+  fi
+
+  section "Sending"
+  # 1. The key goes to the service once, and a transaction token comes back.
+  say_start "Asking for a transaction token"
+  if ! service_token; then
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    die_fail "$TOKEN_WHY No transaction token, so nothing was sent. See '${PROG} configure --show'."
+  fi
+  say_done "Asking for a transaction token" "received; valid for one hour, kept in memory only"
+
+  # 2. The file goes with the token. The key is not sent again.
+  reply="$(mktemp "${TMPDIR:-/tmp}/plumb-reply.XXXXXX")" || die_fail "Cannot make a temporary file."
+  say_start "Sending the masked file"
+  service_upload "$input" "$reply" "$run_id" "$name" "$describe" || true
+  TOKEN=""; code="$SEND_CODE"
+  if [ "$code" != "200" ]; then
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    message="$(reply_text "$reply" message)"
+    rm -f "$reply"
+    case "$code" in
+      "")      die_fail "The file could not be sent. The service did not confirm it arrived." ;;
+      401|403) die_fail "The service refused the upload (answer $code). ${message:-The transaction token or the key was not accepted.}" ;;
+      409)     die_fail "${message:-This run ID is already used by a different file.} Nothing was stored." ;;
+      413)     die_fail "The service says the file is too large (answer 413)." ;;
+      *)       die_fail "The service answered $code. ${message:-The upload did not work.}" ;;
+    esac
+  fi
+  say_done "Sending the masked file" "$size bytes"
+
+  got="$(reply_number "$reply" received_bytes)"
+  tenant="$(reply_text "$reply" tenant_id)"; user="$(reply_text "$reply" user_id)"
+  stored="$(reply_text "$reply" stored_as)"; sum_there="$(reply_text "$reply" sha256)"
+  if reply_true "$reply" already_stored; then again=1; fi
+  rm -f "$reply"
+  if [ "$got" != "$size" ]; then
+    die_fail "The service says it received ${got:-an unknown number of} bytes, and the file is $size. Treat this upload as failed."
+  fi
+  okline "Confirmed: the service received all $size bytes"
+  # The fingerprint (SHA-256) of the file here and of what the service holds.
+  sum_here="$(file_sha256 "$input")"
+  if [ -n "$sum_here" ] && [ -n "$sum_there" ]; then
+    [ "$sum_here" = "$sum_there" ] \
+      || die_fail "The file the service holds does not match the file here (the fingerprints differ). Treat this upload as failed."
+    okline "Confirmed: the file the service holds is identical  ${DIM}same SHA-256 fingerprint${R}"
+  fi
+
+  section "Answer from the service"
+  kv "Account" "${tenant:-not said}"
+  kv "User" "${user:-not said}"
+  kv "Stored as" "${stored:-not said}"
+  if [ "$again" -eq 1 ]; then
+    info "This run was already stored, with the same content. Nothing was written again."
+  fi
+  info "Nothing is checked yet. Uploading only stores the file."
+
+  printf '\n'; rule
+  log_event "$dir" "$run_id" uploaded "$name" "$describe"
+  okline "Sent. Your reference file and unmasked copy never left this machine."
+  next "${PROG} check ${run_id} --target <version>"
+}
+
+cmd_upload() {
+  local input="" host="" run_id="" want="" name="" describe="" label="" id="" latest="" dir="."
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name)      need_value "$1" $# upload; name="$2"; shift 2 ;;
+      --name=*)       name="${1#*=}"; shift ;;
+      -a|--annotate)  need_value "$1" $# upload; describe="$2"; shift 2 ;;
+      --annotate=*)   describe="${1#*=}"; shift ;;
+      -d|--dir)       need_value "$1" $# upload; dir="$2"; shift 2 ;;
+      --dir=*)        dir="${1#*=}"; shift ;;
+      -i|--input)     need_value "$1" $# upload; input="$2"; shift 2 ;;
+      --input=*)      input="${1#*=}"; shift ;;
+      -y|--yes)       ASSUME_YES=1; shift ;;
+      -h|--help)      usage_upload; exit "$EXIT_OK" ;;
+      -*)             die_usage "upload does not know the option '$1'." upload ;;
+      https://*)
+        die_usage "upload no longer takes a link. It uses the address and key from '${PROG} configure'." upload ;;
+      *)
+        if is_run_id "$1"; then
+          [ -z "$want" ] || die_usage "upload takes one run ID, and got a second: '$1'." upload
+          want="$1"; shift
+        else
+          die_usage "'$1' is not a run ID. A run ID looks like PLB-7K3Q-9F2A. Run '${PROG} list' to see yours." upload
+        fi ;;
+    esac
+  done
+
+  name="$(one_line "$name")"; describe="$(one_line "$describe")"
+  [ "${#name}" -le 60 ]      || die_usage "The name may be at most 60 characters." upload
+  [ "${#describe}" -le 200 ] || die_usage "The note may be at most 200 characters." upload
+  dir="${dir%/}"; [ -n "$dir" ] || dir="/"
+  [ -d "$dir" ] || die_fail "The folder '$dir' does not exist."
+
+  # Which run: the run ID given, or the file named with -i, or the default.
+  # The default is the only run in this folder, or the latest one collected.
+  if [ -n "$want" ]; then
+    [ -z "$input" ] || die_usage "Give a run ID or -i <file>, not both." upload
+    input="$dir/UPLOAD-masked-$want.yaml"; input="${input#./}"
+    [ -e "$input" ] || die_fail "No masked file for run $want in '$dir'."
+  elif [ -z "$input" ]; then
+    only_file "$dir" "UPLOAD-masked-" ".yaml"
+    if [ "$FOUND_COUNT" -eq 0 ]; then
+      die_fail "No UPLOAD-masked-<run id>.yaml file in '$dir'. Run '${PROG} collect' first."
+    elif [ "$FOUND_COUNT" -eq 1 ]; then
+      input="$FOUND"
+    else
+      [ "$ASSUME_YES" -eq 0 ] || die_usage "There are $FOUND_COUNT runs here. With --yes, say which one: ${PROG} upload <run id>" upload
+      if [ -f "$dir/$RUNS_LOG" ]; then
+        # shellcheck disable=SC2013   # run IDs are single words
+        for id in $(awk -F '\t' '$2 == "collected" { print $1 }' "$dir/$RUNS_LOG"); do
+          [ -e "$dir/UPLOAD-masked-$id.yaml" ] && latest="$id"
+        done
+      fi
+      [ -n "$latest" ] || die_usage "There are $FOUND_COUNT runs here. Say which one: ${PROG} upload <run id>" upload
+      input="$dir/UPLOAD-masked-$latest.yaml"; input="${input#./}"
+    fi
+  else
+    # A file named with -i decides the folder for the local notebook.
+    case "$input" in */*) dir="${input%/*}" ;; *) dir="." ;; esac
+  fi
+  run_id="$(run_id_in "$input")"
+  label="$(log_field "$dir" "$run_id" collected 4)"
+  # Without --name, the report is named after the run ID. The label is never
+  # used here, because the label stays on this machine.
+  if [ -z "$name" ]; then name="$run_id"; fi
+  need_config upload
+  # Set up with 'configure': the upload is real. Not set up: an echo.
+  if [ "$CFG_ECHO" -eq 0 ]; then
+    upload_real "$input" "$dir" "$run_id" "$label" "$name" "$describe" "$latest"
+    return 0
+  fi
+  host="$(host_of "$CFG_ADDRESS")"
+
+  banner "Upload"
+  about
+
+  section "File"
+  step "$input" 6 "would read this file"
+  step "Looking for the masked marker" 8 "found: this is a masked file"
+  info "A file without the marker is never sent."
+
+  section "Run"
+  if [ -n "$latest" ]; then
+    kv "Run ID" "${B}${run_id}${R}  ${DIM}the latest of ${FOUND_COUNT} runs here; give a run ID to pick another${R}"
+  else
+    kv "Run ID" "${B}${run_id:-unknown}${R}"
+  fi
+  [ -n "$label" ] && kv "Label" "$label  ${DIM}(stays on this machine)${R}"
+  kv "Cluster version" "v${CUR_VERSION}  ${DIM}already in the file (sample)${R}"
+
+  section "Report details, sent with your file"
+  kv "Name" "$name"
+  kv "Note" "${describe:-none}"
+  warn "These two lines are sent exactly as typed. They are not masked,"
+  info "so leave out real system, project or company names."
+
+  section "Destination"
+  kv "Service" "$host  ${DIM}encrypted in transit${R}"
+  kv "Key" "$(hidden_key "$CFG_KEY")"
+  printf '\n'
+  if ! confirm "Send ${input} to ${host}?"; then
+    printf '\n'; info "Nothing was sent."; printf '\n'
+    exit "$EXIT_OK"
+  fi
+
+  section "Sending"
+  step "Sending the masked file" 18 "184 KB (sample)"
+  step "Confirming it arrived" 8
+
+  printf '\n'; rule
+  log_event "$dir" "$run_id" uploaded "$name" "$describe"
+  okline "Sent. Your reference file and unmasked copy never left this machine."
+  info "Nothing is checked yet. Next, say which version you want to go to."
+  next "${PROG} check ${run_id} --target <version>"
+}
+
+# ---------------------------------------------------------------- delete
+
+# Deletes one run on the service: its entry, its masked file and every check.
+# Real only. It never removes a file on this machine.
+cmd_delete() {
+  local want="" dir="." host="" reply="" code="" message="" files="" checks=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -d|--dir)    need_value "$1" $# delete; dir="$2"; shift 2 ;;
+      --dir=*)     dir="${1#*=}"; shift ;;
+      -y|--yes)    ASSUME_YES=1; shift ;;
+      -h|--help)   usage_delete; exit "$EXIT_OK" ;;
+      -*)          die_usage "delete does not know the option '$1'." delete ;;
+      *)
+        [ -z "$want" ] || die_usage "delete takes one run ID, and got a second: '$1'." delete
+        want="$1"; shift ;;
+    esac
+  done
+  [ -n "$want" ] || die_usage "Say which run to delete: ${PROG} delete <run id>. Run '${PROG} list' to see yours." delete
+  is_run_id "$want" || die_usage "'$want' is not a run ID. A run ID looks like PLB-7K3Q-9F2A." delete
+  dir="${dir%/}"; [ -n "$dir" ] || dir="/"
+  [ -d "$dir" ] || die_fail "The folder '$dir' does not exist."
+  load_config
+  if [ -z "$CFG_ADDRESS" ] || [ -z "$CFG_KEY" ]; then
+    die_fail "delete removes a run from the service, and ${PROG} is not set up for it. Run '${PROG} configure'. Nothing was deleted."
+  fi
+  host="$(host_of "$CFG_ADDRESS")"
+
+  banner_real "Delete" "it deletes one run from ${host}. This cannot be undone."
+  section "Run"
+  kv "Run ID" "${B}${want}${R}"
+  info "Deleted on the service: the run's entry, its masked file, and every"
+  info "check with its files."
+  info "Not touched: anything on this machine. Your files stay where they are."
+
+  section "Destination"
+  kv "Service" "$host  ${DIM}encrypted in transit${R}"
+  kv "Key" "$(hidden_key "$CFG_KEY")"
+  printf '\n'
+  if ! confirm "Delete run ${want} from ${host}?"; then
+    printf '\n'; info "Nothing was deleted."; printf '\n'
+    exit "$EXIT_OK"
+  fi
+
+  section "Deleting"
+  say_start "Asking for a transaction token"
+  if ! service_token; then
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    die_fail "$TOKEN_WHY No transaction token, so nothing was deleted. See '${PROG} configure --show'."
+  fi
+  say_done "Asking for a transaction token" "received; valid for one hour, kept in memory only"
+
+  reply="$(mktemp "${TMPDIR:-/tmp}/plumb-reply.XXXXXX")" || die_fail "Cannot make a temporary file."
+  say_start "Deleting the run"
+  service_call DELETE "/runs/$want" "$reply" || true
+  TOKEN=""; code="$SEND_CODE"
+  if [ "$code" != "200" ] || ! reply_true "$reply" deleted; then
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    message="$(reply_text "$reply" message)"
+    rm -f "$reply"
+    case "$code" in
+      "")      die_fail "The service did not confirm the delete. See what it holds: ${PROG} list ${want} --remote" ;;
+      200)     die_fail "The service answered, but did not say the run was deleted. See what it holds: ${PROG} list ${want} --remote" ;;
+      401|403) die_fail "The service refused the delete (answer $code). ${message:-The transaction token or the key was not accepted.} Nothing was deleted." ;;
+      404)     if [ "$message" = "Not Found" ]; then die_fail "The service has no delete yet (answer 404). It may be an older deploy. Nothing was deleted."; fi
+               die_fail "The service has no run ${want} for your account. Nothing was deleted." ;;
+      409)     die_fail "${message:-The run is in use.} Nothing was deleted." ;;
+      *)       die_fail "The service answered $code. ${message:-The delete did not work.} Run it again to finish, or see: ${PROG} list ${want} --remote" ;;
+    esac
+  fi
+  files="$(reply_number "$reply" files_removed)"; checks="$(reply_number "$reply" checks_removed)"
+  rm -f "$reply"
+  say_done "Deleting the run" "${files:-0} file(s) and ${checks:-0} check(s) removed"
+
+  printf '\n'; rule
+  if [ -f "$dir/$RUNS_LOG" ]; then log_event "$dir" "$want" deleted; fi
+  okline "Deleted from ${host}. Nothing on this machine was touched."
+  next "${PROG} list"
+}
+
+# ---------------------------------------------------------------- download
+
+# download_online "<folder to save in>" "<run id>" "<target or nothing>" <force>
+# Real. Asks the service which checks the run has, takes the latest one (the
+# latest against the target, when one is given), and fetches its HTML report
+# and its to-do file into the folder. Nothing on this machine says which
+# check to fetch: the service does.
+download_online() {
+  local dir="$1" run_id="$2" target="$3" force="$4" host="" list="" rc=0 picked="" check_id="" verdict="" at=""
+  local report="" todos="" tre='^v?(1\.[0-9]+)$' cre='^CHK-[A-Z0-9]{4}-[A-Z0-9]{4}$' vre='^1\.[0-9]+$'
+  if [ -n "$target" ]; then
+    [[ "$target" =~ $tre ]] || die_usage "'$target' is not a Kubernetes version. Write it like 1.35." download
+    target="${BASH_REMATCH[1]}"
+  fi
+  host="$(host_of "$CFG_ADDRESS")"
+
+  banner_real "Download" "it fetches a report from ${host} and saves it in '${dir}'. Only the request is sent."
+  section "Source"
+  kv "Service" "$host  ${DIM}encrypted in transit${R}"
+  kv "Key" "$(hidden_key "$CFG_KEY")"
+  kv "Run ID" "${B}${run_id}${R}"
+  kv "Save in" "$dir"
+
+  section "Finding the check"
+  list="$(mktemp "${TMPDIR:-/tmp}/plumb-runs.XXXXXX")" || die_fail "Cannot make a temporary file."
+  say_start "Asking ${host} for the checks of this run"
+  service_runs "$list" "$run_id" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$list"
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    [ "$rc" -ne 2 ] || die_fail "The service has no run ${run_id} for your account. Send it first: ${PROG} upload ${run_id}"
+    die_fail "$REMOTE_WHY Nothing was downloaded."
+  fi
+  # The latest finished check; with --target, the latest against that version.
+  picked="$(pick_check "$list" "$run_id" "$target")"
+  rm -f "$list"
+  IFS=$'\t' read -r check_id target verdict at <<EOT
+$picked
+EOT
+  if ! [[ "$check_id" =~ $cre ]] || ! [[ "$target" =~ $vre ]]; then
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    if [ -n "$3" ]; then
+      die_fail "The service has no finished check of run ${run_id} against v${3#v}. Ask first: ${PROG} check ${run_id} --target ${3#v}"
+    fi
+    die_fail "The service has no finished check of run ${run_id}. Ask first: ${PROG} check ${run_id} --target <version>"
+  fi
+  say_done "Asking ${host} for the checks of this run" "the latest is ${check_id}"
+  kv "Check ID" "$check_id"
+  kv "Target" "v${target}"
+  kv "Verdict" "${verdict:-unknown}"
+  kv "Checked" "$(short_time "$at")"
+
+  report="$dir/report-${run_id}-to-${target}.html"; report="${report#./}"
+  todos="$dir/todos-${run_id}-to-${target}.csv";    todos="${todos#./}"
+  keep_existing "$report" "$force"
+
+  section "Fetching"
+  say_start "Asking for a transaction token"
+  if ! service_token; then
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    die_fail "$TOKEN_WHY No transaction token, so nothing was fetched. See '${PROG} configure --show'."
+  fi
+  say_done "Asking for a transaction token" "received; valid for one hour, kept in memory only"
+  say_start "Fetching the report"
+  if ! fetch_check_file "$run_id" "$check_id" report "$report.part"; then
+    TOKEN=""; rm -f "$report.part"
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    if [ "$SEND_CODE" = "404" ]; then
+      die_fail "The service has no HTML report for check ${check_id}. A check made before reports were added has none. Check again to get one: ${PROG} check ${run_id} --target ${target}"
+    fi
+    die_fail "The report could not be fetched. $REMOTE_WHY"
+  fi
+  # Only a page is kept: anything else the service might send is dropped.
+  if ! head -n 1 "$report.part" | grep -q -i '^<!doctype html>'; then
+    TOKEN=""; rm -f "$report.part"
+    [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+    die_fail "The service sent something that is not a report. Nothing was saved."
+  fi
+  mv -f "$report.part" "$report" || { TOKEN=""; rm -f "$report.part"; die_fail "Could not write '$report'."; }
+  say_done "Fetching the report" "$report  ${DIM}masked${R}"
+  if [ -s "$todos" ] && [ "$force" -eq 0 ]; then
+    okline "$todos  ${DIM}already here, kept; add --force to fetch it again${R}"
+  else
+    say_start "Fetching the to-do file"
+    if fetch_check_file "$run_id" "$check_id" todos "$todos.part" && mv -f "$todos.part" "$todos"; then
+      say_done "Fetching the to-do file" "$todos  ${DIM}masked${R}"
+    else
+      rm -f "$todos.part"
+      [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
+      warn "The to-do file could not be fetched. $REMOTE_WHY"
+    fi
+  fi
+  TOKEN=""
+
+  printf '\n'; rule
+  log_event "$dir" "$run_id" downloaded "$target"
+  okline "Downloaded to ${dir}. Open ${report} in a browser."
+  info "Names in it are placeholders. The service made the report from your masked file."
+  if [ -f "$dir/KEEP-reference-${run_id}.yaml" ]; then
+    next "${PROG} unmask -r KEEP-reference-${run_id}.yaml -i ${report##*/}"
+  else
+    info "To put real names back: ${PROG} unmask -r <your KEEP-reference file> -i ${report}"
+    printf '\n'
+  fi
+}
+
+cmd_download() {
+  local dir="." force=0 host="" run_id="" want="" target="" report="" todos=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -t|--target) need_value "$1" $# download; target="$2"; shift 2 ;;
+      --target=*)  target="${1#*=}"; shift ;;
+      -d|--dir)    need_value "$1" $# download; dir="$2"; shift 2 ;;
+      --dir=*)     dir="${1#*=}"; shift ;;
+      -f|--force)  force=1; shift ;;
+      -h|--help)   usage_download; exit "$EXIT_OK" ;;
+      -*)          die_usage "download does not know the option '$1'." download ;;
+      https://*)   die_usage "download does not take a link. Give the run ID: ${PROG} download <run id>" download ;;
+      *)
+        [ -z "$want" ] || die_usage "download takes one run ID, and got a second: '$1'." download
+        want="$1"; shift ;;
+    esac
+  done
+  dir="${dir%/}"; [ -n "$dir" ] || dir="/"
+  [ -d "$dir" ] || die_fail "The folder '$dir' does not exist."
+  if [ -n "$want" ]; then
+    is_run_id "$want" || die_usage "'$want' is not a run ID. A run ID looks like PLB-7K3Q-9F2A. Run '${PROG} list' to see yours." download
+    run_id="$want"
+  else
+    one_run "$dir" download; run_id="$ONE_RUN"
+  fi
+  # Set up with 'configure': download is real. The check and its report are
+  # on the service, so the check is found there, never in a folder. --dir
+  # only says where the files are saved.
+  load_config
+  if [ -n "$CFG_ADDRESS" ] && [ -n "$CFG_KEY" ]; then
+    download_online "$dir" "$run_id" "$target" "$force"
+    return 0
+  fi
+  if [ -n "$target" ]; then set_target "$target" download; target="$TARGET"; fi
+  check_state "$dir" "$run_id" "$target"
+  case "$CHECK_STATE" in
+    none)
+      if [ -n "$target" ]; then
+        die_fail "Run $run_id has not been checked against v${target}. Ask first: ${PROG} check $run_id --target $target"
+      fi
+      die_fail "Run $run_id has not been checked yet. Ask first: ${PROG} check $run_id --target <version>" ;;
+    checking)
+      die_fail "The check of run $run_id against v${CHECK_TARGET} is still running. Try again shortly, or see: ${PROG} status $run_id" ;;
+  esac
+  target="$CHECK_TARGET"
+  need_config download
+  host="$(host_of "$CFG_ADDRESS")"
+  report="$dir/report-${run_id}-to-${target}.html"; report="${report#./}"
+  todos="$dir/todos-${run_id}-to-${target}.csv";    todos="${todos#./}"
+  keep_existing "$report" "$force"
+  keep_existing "$todos" "$force"
+
+  banner "Download"
+
+  section "Source"
+  kv "Service" "$host"
+  kv "Key" "$(hidden_key "$CFG_KEY")"
+  kv "Run ID" "${B}${run_id}${R}"
+  kv "Upgrade" "v${CUR_VERSION} ${ARROW} v${target}"
+
+  section "Fetching"
+  step "$report" 14 "the report, masked"
+  write_blank "$report"
+  step "$todos" 8 "the to-do list, masked"
+  write_blank "$todos"
+  info "Echo build: these two files are blank."
+
+  printf '\n'; rule
+  log_event "$dir" "$run_id" downloaded "$target"
+  okline "Downloaded to ${dir}"
+  next "${PROG} unmask -r KEEP-reference-${run_id}.yaml -i ${report}"
+}
+
+# ---------------------------------------------------------------- summary
+
+# pick_check "<list from service_runs>" "<run id>" "<target or nothing>"
+# Prints "check ID <tab> target <tab> verdict <tab> checked at" of the latest
+# finished check; with a target, the latest against that version.
+pick_check() {
+  awk -F '\t' -v id="$2" -v t="$3" '$1 == "C" && $2 == id && (t == "" || $4 == t) && $6 >= at { at = $6; line = $3 "\t" $4 "\t" $5 "\t" $6 } END { printf "%s", line }' "$1"
+}
+
+# summary_remote "<run id>" "<target or nothing>"
+# Real. Asks the service for the run's latest check and shows its result.
+# Nothing is read from a folder and nothing is saved.
+summary_remote() {
+  local run_id="$1" target="$2" host="" list="" res="" rc=0 picked="" check_id="" found_t=""
+  local cre='^CHK-[A-Z0-9]{4}-[A-Z0-9]{4}$' vre='^1\.[0-9]+$'
+  load_config
+  if [ -z "$CFG_ADDRESS" ] || [ -z "$CFG_KEY" ]; then
+    die_fail "summary --remote asks the service, and ${PROG} is not set up to reach it. Run '${PROG} configure' first."
+  fi
+  host="$(host_of "$CFG_ADDRESS")"
+  list="$(mktemp "${TMPDIR:-/tmp}/plumb-runs.XXXXXX")" || die_fail "Cannot make a temporary file."
+  service_runs "$list" "$run_id" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$list"
+    [ "$rc" -ne 2 ] || die_fail "The service has no run ${run_id} for your account. Send it first: ${PROG} upload ${run_id}"
+    die_fail "$REMOTE_WHY"
+  fi
+  picked="$(pick_check "$list" "$run_id" "$target")"
+  rm -f "$list"
+  IFS=$'\t' read -r check_id found_t _ <<EOT
+$picked
+EOT
+  if ! [[ "$check_id" =~ $cre ]] || ! [[ "$found_t" =~ $vre ]]; then
+    if [ -n "$target" ]; then
+      die_fail "The service has no finished check of run ${run_id} against v${target}. Ask first: ${PROG} check ${run_id} --target ${target}"
+    fi
+    die_fail "The service has no finished check of run ${run_id}. Ask first: ${PROG} check ${run_id} --target <version>"
+  fi
+  res="$(mktemp "${TMPDIR:-/tmp}/plumb-result.XXXXXX")" || die_fail "Cannot make a temporary file."
+  if ! service_token; then rm -f "$res"; die_fail "$TOKEN_WHY No transaction token, so nothing was fetched."; fi
+  if ! fetch_check_file "$run_id" "$check_id" result "$res"; then
+    TOKEN=""; rm -f "$res"
+    die_fail "The result of check ${check_id} could not be fetched. $REMOTE_WHY"
+  fi
+  TOKEN=""
+  if [ "$(res_value "$res" target)" != "$found_t" ] || [ -z "$(res_value "$res" verdict)" ]; then
+    rm -f "$res"
+    die_fail "The service sent a result this version of ${PROG} cannot read."
+  fi
+  ONLINE_HOST="$host"
+  show_local "." "$res" "Summary (online check, from the service)" 4
+  rm -f "$res"
+}
+
+cmd_summary() {
+  local input="" reference="" run_id="" ref_id="" dir="." want="" target="" source="" name="" local_t=""
+  local where="" dir_given=0
+  local n1="node-0001 to node-0012" a1="workload-0017" a2="namespace-0003"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -t|--target)     need_value "$1" $# summary; target="$2"; shift 2 ;;
+      --target=*)      target="${1#*=}"; shift ;;
+      -i|--input)      need_value "$1" $# summary; input="$2"; shift 2 ;;
+      --input=*)       input="${1#*=}"; shift ;;
+      -r|--reference)  need_value "$1" $# summary; reference="$2"; shift 2 ;;
+      --reference=*)   reference="${1#*=}"; shift ;;
+      -d|--dir)        need_value "$1" $# summary; dir="$2"; dir_given=1; shift 2 ;;
+      --dir=*)         dir="${1#*=}"; dir_given=1; shift ;;
+      --local)         [ "$where" != "remote" ] || die_usage "Give --local or --remote, not both." summary
+                       where="local"; shift ;;
+      --remote)        [ "$where" != "local" ] || die_usage "Give --local or --remote, not both." summary
+                       where="remote"; shift ;;
+      -h|--help)       usage_summary; exit "$EXIT_OK" ;;
+      -*)              die_usage "summary does not know the option '$1'." summary ;;
+      *)
+        [ -z "$want" ] || die_usage "summary takes one run ID, and got a second: '$1'." summary
+        want="$1"; shift ;;
+    esac
+  done
+  dir="${dir%/}"; [ -n "$dir" ] || dir="/"
+  [ -d "$dir" ] || die_fail "The folder '$dir' does not exist."
+  if [ -n "$target" ]; then
+    local tre='^v?(1\.[0-9]+)$'
+    [[ "$target" =~ $tre ]] || die_usage "'$target' is not a Kubernetes version. Write it like 1.35." summary
+    target="${BASH_REMATCH[1]}"
+  fi
+
+  # --remote: the latest check the service holds. It reads no folder.
+  if [ "$where" = "remote" ]; then
+    [ "$dir_given" -eq 0 ] || die_usage "summary --remote asks the service and reads no folder, so it takes no -d." summary
+    [ -z "$input" ] && [ -z "$reference" ] || die_usage "-i and -r belong to a summary read from this machine. Leave --remote out." summary
+    if [ -n "$want" ]; then
+      is_run_id "$want" || die_usage "'$want' is not a run ID. A run ID looks like PLB-7K3Q-9F2A. Run '${PROG} list' to see yours." summary
+      run_id="$want"
+    else
+      one_run "." summary; run_id="$ONE_RUN"
+    fi
+    summary_remote "$run_id" "$target"
+    return 0
+  fi
+
+  if [ -n "$input" ]; then
+    # A report file named directly.
+    [ -z "$want" ] || die_usage "Give a run ID or -i <file>, not both." summary
+    run_id="$(run_id_in "$input")"
+    [ -n "$target" ] || target="$(target_in "${input##*/}")"
+    [ -n "$target" ] || target="$NEWEST_VERSION"
+    source="the downloaded report"
+  else
+    if [ -n "$want" ]; then
+      is_run_id "$want" || die_usage "'$want' is not a run ID. A run ID looks like PLB-7K3Q-9F2A. Run '${PROG} list' to see yours." summary
+      run_id="$want"
+    else
+      one_run "$dir" summary; run_id="$ONE_RUN"
+    fi
+    # A local check keeps its result on this machine. It is shown when it is
+    # the latest check of this run, or the latest against the target asked for.
+    # A real online check keeps its fetched result here too, and is shown
+    # the same way.
+    local_t="$(awk -F '\t' -v id="$run_id" -v t="$target" '$1 == id && ($2 == "checked" || $2 == "localcheck" || $2 == "onlinecheck") && (t == "" || $4 == t) { ev = $2; v = $4 } END { if (ev == "localcheck" || ev == "onlinecheck") printf "%s %s", ev, v }' "$dir/$RUNS_LOG" 2>/dev/null)"
+    case "$local_t" in
+      "localcheck "*)
+        local_t="${local_t#* }"
+        if [ -f "$dir/.plumb-local-${run_id}-to-${local_t}" ]; then
+          show_local "$dir" "$dir/.plumb-local-${run_id}-to-${local_t}" "Summary (local check)" 0
+          return 0
+        fi ;;
+      "onlinecheck "*)
+        local_t="${local_t#* }"
+        if [ -f "$dir/.plumb-online-${run_id}-to-${local_t}" ]; then
+          show_local "$dir" "$dir/.plumb-online-${run_id}-to-${local_t}" "Summary (online check)" 3
+          return 0
+        fi ;;
+    esac
+    check_state "$dir" "$run_id" "$target"
+    case "$CHECK_STATE" in
+      none)
+        if [ -n "$target" ]; then
+          die_fail "Run $run_id has not been checked against v${target}. Ask first: ${PROG} check $run_id --target $target"
+        fi
+        die_fail "No check of run $run_id was found in '$dir'. If you used -d with check, add the same -d here. Otherwise ask first: ${PROG} check $run_id --target <version>" ;;
+      checking)
+        die_fail "The check of run $run_id against v${CHECK_TARGET} is still running. Try again shortly, or see: ${PROG} status $run_id" ;;
+    esac
+    target="$CHECK_TARGET"
+    input="$dir/report-${run_id}-to-${target}.html"; input="${input#./}"
+    # The downloaded report is read if it is here; otherwise the service is asked.
+    if [ -e "$input" ]; then
+      source="the downloaded report"
+    else
+      need_config summary
+      source="the service ($(host_of "$CFG_ADDRESS"))"
+    fi
+  fi
+  if [ -n "$reference" ]; then
+    ref_id="$(run_id_in "$reference")"
+    if [ -n "$run_id" ] && [ -n "$ref_id" ] && [ "$run_id" != "$ref_id" ]; then
+      die_fail "The reference file is for run ${ref_id}, but the report is for run ${run_id}."
+    fi
+    n1="worker-01 to worker-12"; a1="checkout-api"; a2="payments"
+  fi
+
+  banner "Summary: result of the check"
+
+  step "Reading from ${source}" 7
+  if [ -n "$reference" ]; then
+    step "Reading ${reference}" 5 "real names shown"
+  fi
+
+  section "Report"
+  [ -n "$run_id" ] && kv "Run ID" "$run_id"
+  name="$(log_field "$dir" "$run_id" uploaded 4)"; [ -n "$name" ] && kv "Name" "$name"
+  name="$(log_field "$dir" "$run_id" uploaded 5)"; [ -n "$name" ] && kv "Note" "$name"
+  kv "Upgrade" "v${CUR_VERSION} ${ARROW} v${target}"
+  kv "Cluster" "20 nodes, 214 workloads, 23 add-ons"
+  if [ -n "$reference" ]; then kv "Names" "unmasked, from your reference file"; else kv "Names" "masked"; fi
+
+  section "Verdict"
+  printf '  %s%sReady with fixes%s  %s2 critical items to fix before you upgrade%s\n' "$B" "$GOLD" "$R" "$DIM" "$R"
+
+  section "Items by severity"
+  printf '  %s%-10s%s %s%2s%s   %s%-10s%s %s%2s%s   %s%-10s%s %s%2s%s\n' \
+    "$RED" "Critical" "$R" "$B" "2" "$R" "$GOLD" "High" "$R" "$B" "5" "$R" "$BLUE" "Medium" "$R" "$B" "9" "$R"
+
+  section "What is affected"
+  printf '  %-22s %s%2s%s\n' "APIs" "$B" "4" "$R"
+  printf '  %-22s %s%2s%s\n' "Add-ons" "$B" "3" "$R"
+  printf '  %-22s %s%2s%s  %sof 20%s\n' "Nodes" "$B" "12" "$R" "$DIM" "$R"
+  printf '  %-22s %s%2s%s\n' "Webhooks" "$B" "1" "$R"
+
+  section "Fix these first"
+  printf '  %s1%s  %sCritical%s  Switch 12 nodes from cgroup v1 to cgroup v2  %s%s%s\n' "$B" "$R" "$RED" "$R" "$DIM" "$n1" "$R"
+  printf '  %s2%s  %sCritical%s  Replace a removed flow-control API version  %s%s%s\n' "$B" "$R" "$RED" "$R" "$DIM" "$a1" "$R"
+  printf '  %s3%s  %sHigh%s      Upgrade cert-manager before the first step  %s%s%s\n' "$B" "$R" "$GOLD" "$R" "$DIM" "$a2" "$R"
+
+  section "Upgrade path"
+  printf '  %s  %s(%s)%s\n' "$(path_to "$target")" "$DIM" "$(steps_to "$target")" "$R"
+
+  printf '\n'; rule
+  info "This is a summary. The full list, the fix for each item and the upgrade"
+  info "steps are in the report: ${PROG} download ${run_id:-<run id>}"
+  if [ -z "$reference" ]; then
+    info "Names above are placeholders. Add -r <reference file> to see real names."
+  else
+    warn "Real names are shown above. Take care where you paste this."
+  fi
+  next "${PROG} download ${run_id:-<run id>}"
+}
+
+# ---------------------------------------------------------------- unmask
+
+type_from_name() {   # prints csv, html, yaml or nothing
+  case "$1" in
+    *.csv|*.CSV)                  printf 'csv' ;;
+    *.html|*.htm|*.HTML|*.HTM)    printf 'html' ;;
+    *.yaml|*.yml|*.YAML|*.YML)    printf 'yaml' ;;
+    *)                            printf '' ;;
+  esac
+}
+
+cmd_unmask() {
+  local reference="" input="" output="" type="" force=0
+  local guessed="" base="" stem="" ext="" dirpart="" out_type="" ref_id="" in_id="" stats="" header=0
+  local n_known=0 n_done=0 n_distinct=0 n_left=0 left_list="" in_kind="" out_dir=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -r|--reference) need_value "$1" $# unmask; reference="$2"; shift 2 ;;
+      --reference=*)  reference="${1#*=}"; shift ;;
+      -i|--input)     need_value "$1" $# unmask; input="$2"; shift 2 ;;
+      --input=*)      input="${1#*=}"; shift ;;
+      -o|--output)    need_value "$1" $# unmask; output="$2"; shift 2 ;;
+      --output=*)     output="${1#*=}"; shift ;;
+      --type)         need_value "$1" $# unmask; type="$2"; shift 2 ;;
+      -t)             die_usage "On unmask, write --type in full. The short -t now means --target, on check." unmask ;;
+      --type=*)       type="${1#*=}"; shift ;;
+      -f|--force)     force=1; shift ;;
+      -h|--help)      usage_unmask; exit "$EXIT_OK" ;;
+      *)              die_usage "unmask does not know the option '$1'." unmask ;;
+    esac
+  done
+
+  [ -n "$reference" ] || die_usage "unmask needs your reference file: -r <file>" unmask
+  [ -n "$input" ]     || die_usage "unmask needs the file to unmask: -i <file>" unmask
+
+  # Type: from -t if given, otherwise from the input's file ending.
+  guessed="$(type_from_name "$input")"
+  if [ -n "$type" ]; then
+    case "$type" in
+      csv|html|yaml) ;;
+      yml)  type="yaml" ;;
+      htm)  type="html" ;;
+      *) die_usage "The type must be csv, html or yaml. Got '$type'." unmask ;;
+    esac
+  else
+    type="$guessed"
+    [ -n "$type" ] || die_usage "Cannot tell the type of '$input' from its name. Add --type csv, --type html or --type yaml." unmask
+  fi
+
+  # Output: -o names a file, or a folder to write the usual name into.
+  # Without -o the copy is written beside the input.
+  if [ -n "$output" ] && [ -d "$output" ]; then
+    out_dir="${output%/}"; [ -n "$out_dir" ] || out_dir="/"
+    output=""
+  fi
+  case "$output" in
+    */) die_fail "The folder '${output%/}' does not exist." ;;
+  esac
+  if [ -z "$output" ]; then
+    base="${input##*/}"
+    case "$input" in
+      */*) dirpart="${input%/*}/" ;;
+      *)   dirpart="" ;;
+    esac
+    if [ -n "$out_dir" ]; then dirpart="${out_dir%/}/"; fi
+    case "$base" in
+      ?*.*) stem="${base%.*}"; ext=".${base##*.}" ;;
+      *)    stem="$base"; ext="" ;;
+    esac
+    # An unmasked copy of the upload file must never look like something to send.
+    case "$stem" in UPLOAD-masked-*) stem="KEEP-${stem#UPLOAD-masked-}" ;; esac
+    output="${dirpart}${stem}-unmasked-$(timestamp)${ext}"
+  fi
+
+  # Both files must be here, and the reference file must be a real one.
+  [ -f "$reference" ] || die_fail "The reference file '$reference' was not found."
+  [ -f "$input" ]     || die_fail "The input file '$input' was not found."
+  grep -q '^  kind: "reference"' "$reference" 2>/dev/null \
+    || die_fail "'$reference' is not a Plumb reference file. It should be the KEEP-reference file from the same run."
+  if grep -q '^  kind: "reference"' "$input" 2>/dev/null; then
+    die_usage "You gave a reference file as the input. Use -r for the reference file and -i for the file to unmask." unmask
+  fi
+  in_kind="$(sed -n '1,4s/^  kind: "\([a-z]*\)"$/\1/p' "$input" 2>/dev/null | head -n 1)"
+  [ "$in_kind" != "unmasked" ] || die_fail "'$input' is already an unmasked copy. There is nothing to unmask."
+  [ "$in_kind" = "masked" ] && header=1
+
+  # The run ID inside the reference file must match the input's: from inside
+  # the input if it is there, otherwise from the input's name.
+  ref_id="$(sed -n 's/^  run_id: "\(PLB-[A-Z0-9-]*\)"$/\1/p' "$reference" | head -n 1)"
+  [ -n "$ref_id" ] || ref_id="$(run_id_in "$reference")"
+  in_id="$(sed -n 's/^  run_id: "\(PLB-[A-Z0-9-]*\)"$/\1/p' "$input" 2>/dev/null | head -n 1)"
+  [ -n "$in_id" ] || in_id="$(run_id_in "$(grep -o 'PLB-[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]-[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]' "$input" 2>/dev/null | head -n 1)")"
+  [ -n "$in_id" ] || in_id="$(run_id_in "${input##*/}")"
+  if [ -n "$ref_id" ] && [ -n "$in_id" ] && [ "$ref_id" != "$in_id" ]; then
+    die_fail "The reference file is for run ${ref_id}, but the input is for run ${in_id}. Use the reference file from the same run."
+  fi
+  [ "$output" != "$input" ]     || die_usage "The output file must not be the input file." unmask
+  [ "$output" != "$reference" ] || die_usage "The output file must not be the reference file." unmask
+  if [ -e "$output" ] && [ "$force" -eq 0 ]; then
+    die_fail "'$output' already exists. Choose another name with -o, or add --force to replace it."
+  fi
+
+  printf '\n%s%s%s %s%s%s  %s%s %s%s\n' "$B" "$BLUE" "$PROG" "$R" "$DIM" "$VERSION" "$DOT" "$R" "$DIM" "$TAGLINE$R"
+  rule
+  printf '%sUnmask%s\n' "$B" "$R"
+  printf '%s%s This command is real: it writes a file with real names, on this machine only.%s\n\n' "$GOLD" "$WARN_MARK" "$R"
+
+  section "Files"
+  kv "Reference" "$reference"
+  kv "Input" "$input"
+  kv "Output" "$output"
+  if [ -n "$guessed" ] && [ "$guessed" != "$type" ]; then
+    kv "Type" "$type (from --type; the file ending says $guessed)"
+  elif [ -z "$guessed" ]; then
+    kv "Type" "$type (from --type)"
+  else
+    kv "Type" "$type (from the file ending)"
+  fi
+  out_type="$(type_from_name "$output")"
+  if [ -n "$out_type" ] && [ "$out_type" != "$type" ]; then
+    warn "The output name ends like $out_type, but the content will be $type."
+  fi
+
+  section "Unmasking"
+  if [ -n "$ref_id" ] && [ -n "$in_id" ]; then
+    okline "Both files are from the same run  ${DIM}${ref_id}${R}"
+  else
+    warn "The input does not say which run it is from, so the run could not be confirmed."
+  fi
+
+  # A report from the echo commands is an empty file. There is nothing in it
+  # to unmask, so an empty output is written and the reason is given.
+  if [ ! -s "$input" ]; then
+    ( umask 077; : > "$output" ) || die_fail "Cannot write '$output'."
+    warn "The input file is empty. It is a blank placeholder from a command that"
+    info "is still an echo in this build, so there were no names to put back."
+    printf '\n'; rule
+    case "$output" in */*) log_event "${output%/*}" "$in_id" unmasked ;; *) log_event "." "$in_id" unmasked ;; esac
+    okline "Wrote an empty ${output}. The input file was not changed."
+    printf '\n'
+    return 0
+  fi
+
+  stats="$(mktemp "${TMPDIR:-/tmp}/plumb-stats.XXXXXX")" || die_fail "Cannot create a temporary file."
+  if ! ( umask 077; LC_ALL=C awk -v TYPE="$type" -v HEADER="$header" -v STATS="$stats" "$PLUMB_UNMASK_AWK" "$reference" "$input" > "$output" ); then
+    rm -f "$stats" "$output"
+    die_fail "Unmasking failed. Nothing was written."
+  fi
+  IFS=$'\t' read -r n_known n_done n_distinct n_left left_list < "$stats" || true
+  rm -f "$stats"
+  okline "Read the reference file  ${DIM}${n_known:-0} names${R}"
+  if [ "${n_done:-0}" -eq 0 ]; then
+    rm -f "$output"
+    printf '\n'; rule
+    okline "Nothing to unmask. '$input' has no masked names, so it already shows real names."
+    info "No file was written. Open '$input' as it is."
+    printf '\n'
+    exit "$EXIT_OK"
+  fi
+  okline "Put the real names back  ${DIM}${n_done} placeholders replaced, ${n_distinct} different names${R}"
+  if [ "${n_left:-0}" -gt 0 ]; then
+    warn "${n_left} placeholder(s) had no match in the reference file, for example: ${left_list}"
+    info "They were left as they are. The reference file may be from a different run."
+  else
+    okline "No placeholders left over"
+  fi
+  chmod 600 "$output" 2>/dev/null || true
+  okline "Wrote ${output}  ${DIM}readable only by you${R}"
+
+  printf '\n'; rule
+  case "$output" in */*) log_event "${output%/*}" "$in_id" unmasked ;; *) log_event "." "$in_id" unmasked ;; esac
+  okline "Unmasked. The input file was not changed."
+  warn "The output contains real names. Do not send it outside your organisation."
+  printf '\n'
+}
+
+# ---------------------------------------------------------------- start
+
+ASSUME_YES=0
+
+# Options that apply to every command may appear anywhere on the line.
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    --no-color) USE_COLOR=0 ;;
+    --fast)     FAST=1 ;;
+    *)          ARGS[${#ARGS[@]}]="$a" ;;
+  esac
+done
+set_style
+if [ "${#ARGS[@]}" -gt 0 ]; then set -- "${ARGS[@]}"; else set --; fi
+
+if [ $# -eq 0 ]; then
+  usage_main
+  exit "$EXIT_OK"
+fi
+
+command="$1"; shift
+
+case "$command" in
+  collect)       cmd_collect "$@" ;;
+  check)         cmd_check "$@" ;;
+  upload)        cmd_upload "$@" ;;
+  download)      cmd_download "$@" ;;
+  list|status|-l|--list) cmd_list "$@" ;;
+  delete)        cmd_delete "$@" ;;
+  configure)     cmd_configure "$@" ;;
+  summary)       cmd_summary "$@" ;;
+  unmask)        cmd_unmask "$@" ;;
+  rules)         cmd_rules "$@" ;;
+  help|-h|--help)
+    if [ $# -gt 0 ]; then show_help_for "$1"; else usage_main; fi ;;
+  version|-V|--version)
+    printf '%s %s\n' "$PROG" "$VERSION"; about ;;
+  -*)            die_usage "'$command' is not an option ${PROG} knows." ;;
+  *)             die_usage "There is no command called '$command'." ;;
+esac
+
+exit "$EXIT_OK"
