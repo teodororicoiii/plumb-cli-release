@@ -19,7 +19,7 @@
 
 set -u
 
-VERSION="0.25.0"
+VERSION="0.25.1"
 PROG="plumb"
 TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
 
@@ -2614,6 +2614,8 @@ rules_update_real() {
   if [ "$SEND_CODE" != "200" ]; then
     message="$(reply_text "$reply" message)"; rm -rf "$work"
     [ -n "$SEND_CODE" ] || die_fail "Could not reach $(host_of "$CFG_ADDRESS"). Nothing was changed."
+    # A refusal with a reason, such as a plan with no offline mode: show the reason itself.
+    if [ "$SEND_CODE" = "403" ] && [ -n "$message" ]; then die_fail "${message} Nothing was changed."; fi
     die_fail "The service answered ${SEND_CODE} when asked for its rules. ${message:-} Nothing was changed."
   fi
   version="$(reply_text "$reply" version)"
