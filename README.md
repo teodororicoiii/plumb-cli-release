@@ -2,6 +2,8 @@
 
 The platform for Kubernetes upgrade readiness and compatibility checks.
 
+Website: https://plumb.teodororico.com
+
 Plumb answers one question: can this cluster go to that Kubernetes version, and what must be fixed first? It is one shell script. It reads your cluster through `kubectl`, read-only, and installs nothing in it. Names from your cluster are masked on your machine before anything is sent.
 
 ## What you need
@@ -33,6 +35,7 @@ Run it from wherever you already run `kubectl`.
 
 ## More
 
+- Website: https://plumb.teodororico.com
 - Docs: https://plumb.teodororico.com/docs.html
 - To get a newer version of the script: `git pull`
 
