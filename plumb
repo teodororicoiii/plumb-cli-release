@@ -21,7 +21,7 @@
 
 set -u
 
-VERSION="0.27.2"
+VERSION="0.27.3"
 PROG="plumb"
 TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
 
@@ -1875,7 +1875,7 @@ cmd_list() {
 # Sample values for the echo build. In the real version the current version
 # comes from your upload and the newest supported version from the service.
 CUR_VERSION="1.31"
-NEWEST_VERSION="1.35"
+NEWEST_VERSION="1.38"
 READY_AFTER="${PLUMB_READY_AFTER:-12}"   # echo build: a check shows as Ready after this many seconds
 
 TARGET=""
