@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 240" width="960" height="240" role="img" aria-label="plumb collect writes three files. Only the masked file is sent. The reference file and the unmasked copy stay on your machine.">
+<rect width="960" height="240" rx="16" fill="#FFFFFF"/><rect x="0.75" y="0.75" width="958.5" height="238.5" rx="16" fill="none" stroke="#D5DCE6" stroke-width="1.5"/>
+<text x="30" y="42" font-size="15" font-weight="700" fill="#0F1B2D" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">plumb collect writes three files</text><text x="268" y="42" font-size="13" fill="#5B6B80" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">each name carries the run ID</text>
+<g><rect x="30" y="64" width="284" height="150" rx="12" fill="#E8F0FE" stroke="#1967D2" stroke-width="1.5"/>
+<path d="M48 84 h17 l8 8 v24 h-25 z M65 84 v8 h8" fill="#fff" stroke="#1967D2" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="84" y="98" font-size="11" font-weight="700" fill="#1967D2" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">THE ONLY FILE YOU SEND</text>
+<text x="84" y="115" font-size="12" font-weight="700" fill="#0F1B2D" font-family="SFMono-Regular,Menlo,Consolas,monospace">UPLOAD-masked-&lt;run id&gt;.yaml</text>
+<text x="48" y="152" font-size="12.5" fill="#0F1B2D" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Component names and versions. Every</text><text x="48" y="171" font-size="12.5" fill="#0F1B2D" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">name you chose is a placeholder.</text></g>
+<g><rect x="338" y="64" width="284" height="150" rx="12" fill="#F4F7FB" stroke="#D5DCE6" stroke-width="1.5"/>
+<path d="M356 84 h17 l8 8 v24 h-25 z M373 84 v8 h8" fill="#fff" stroke="#5B6B80" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="392" y="98" font-size="11" font-weight="700" fill="#5B6B80" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">STAYS ON YOUR MACHINE</text>
+<text x="392" y="115" font-size="12" font-weight="700" fill="#0F1B2D" font-family="SFMono-Regular,Menlo,Consolas,monospace">KEEP-reference-&lt;run id&gt;.yaml</text>
+<text x="356" y="152" font-size="12.5" fill="#0F1B2D" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">Which placeholder stands for which</text><text x="356" y="171" font-size="12.5" fill="#0F1B2D" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">name. Needed to unmask a report.</text></g>
+<g><rect x="646" y="64" width="284" height="150" rx="12" fill="#F4F7FB" stroke="#D5DCE6" stroke-width="1.5"/>
+<path d="M664 84 h17 l8 8 v24 h-25 z M681 84 v8 h8" fill="#fff" stroke="#5B6B80" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="700" y="98" font-size="11" font-weight="700" fill="#5B6B80" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">STAYS ON YOUR MACHINE</text>
+<text x="700" y="115" font-size="12" font-weight="700" fill="#0F1B2D" font-family="SFMono-Regular,Menlo,Consolas,monospace">KEEP-unmasked-&lt;run id&gt;.yaml</text>
+<text x="664" y="152" font-size="12.5" fill="#0F1B2D" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">What was collected, before masking,</text><text x="664" y="171" font-size="12.5" fill="#0F1B2D" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">so you can see what was changed.</text></g>
+</svg>
