@@ -24,11 +24,11 @@ cd plumb-cli-release
 - Service address: `https://api.teodororico.com`
 - API key: starts with `plb_`
 
-On the Free plan you are ready now. Your checks run online, so no rules are needed on your machine.
+On the Free and Team plans you are ready now. Your checks run online, so no rules are needed on your machine.
 
-### Offline mode (Team and Platform plans)
+### Offline mode (Platform plan)
 
-To check on your own machine with no upload, get the signed rules. This also needs `openssl`. Offline mode is not supported on the Free plan.
+To check on your own machine with no upload, get the signed rules. This also needs `openssl`. Offline mode is not supported on the Free and Team plans.
 
 ```
 ./plumb rules update     # get the signed rules

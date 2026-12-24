@@ -21,7 +21,7 @@
 
 set -u
 
-VERSION="0.27.1"
+VERSION="0.27.2"
 PROG="plumb"
 TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
 
@@ -649,7 +649,7 @@ ${B}Options${R}
                         fetch again a version you already have
       --rules <file>    status: look at this file
 
-Offline mode is part of the top plan. The rules carry an expiry date; after
+Offline mode is part of the Platform plan. The rules carry an expiry date; after
 it, a local check still runs and shows a warning until the rules are updated.
 
 A released copy of the rules comes with a signature file, rules.yaml.sig,
@@ -1463,7 +1463,7 @@ cmd_collect() {
     info "For the online report instead: ${PROG} upload ${run_id}"
   else
     next_step 2 "${PROG} upload ${run_id}" "sends the masked file to the service"
-    info "Offline mode (Team and Platform plans): ${PROG} check ${run_id} --local --target <version>"
+    info "Offline mode (Platform plan): ${PROG} check ${run_id} --local --target <version>"
   fi
   printf '\n'
 }
