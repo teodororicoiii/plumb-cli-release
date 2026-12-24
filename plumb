@@ -21,7 +21,7 @@
 
 set -u
 
-VERSION="0.26.0"
+VERSION="0.27.0"
 PROG="plumb"
 TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
 
@@ -293,7 +293,8 @@ ${B}What it writes${R}  (each name carries the run ID)
 This command is real in this build. It uses only read-only kubectl commands
 (get, api-versions, auth can-i, config view) and no network other than
 kubectl's own connection. It never reads Secrets, ConfigMaps, environment
-variables or logs.
+variables or logs. It uses the access your kubectl already has: what it may
+not read, such as roles, is marked not collected and checked by hand instead.
 
 EOT
 }
@@ -1088,6 +1089,8 @@ $1 == "S" { head("aggregated_apis"); g = $2; sub(/^[^.]*\./, "", g)
             print "    service_namespace: " q(mns($4)); print "    service: " q(mk("service", $5)); next }
 $1 == "T" { head("storage_classes"); print "  - name: " q(mk("storageclass", $2)); print "    provisioner: " q($3); next }
 $1 == "K" { head("control_plane"); print "  - component: " q($2); print "    image: " q(mimg($3)); print "    flags: " q($4); print "    feature_gates: " q($5); next }
+$1 == "G" { head("gitrepo_volumes"); print "  - kind: " q($2); print "    namespace: " q(mns($3)); print "    name: " q($2 == "Pod" ? mk("pod", $4) : mk("workload", $4)); next }
+$1 == "Q" { head("exec_roles"); print "  - kind: " q($2); print "    namespace: " q(mns($3)); print "    name: " q(mk("role", $4)); print "    missing_create: " q($5); next }
 $1 == "X" { head("not_collected"); print "  - what: " q($2); print "    why: " q(mask ? ph("note", $3) : $3); next }
 END {
   if (mask && REF != "") {
@@ -1154,7 +1157,7 @@ HEADER == 1 && FNR <= 4 {
     if (tok in real) { out = out substr(line, 1, RSTART - 1) real[tok]; done++; if (!(tok in seen)) { seen[tok] = 1; distinct++ } }
     else {
       out = out substr(line, 1, RSTART - 1) tok
-      if (tok ~ /^(node|namespace|workload|registry|image|tag|crd|webhook|service|chart|pod|pdb|storageclass|apiservice|apigroup|context|server|path|note)-[0-9][0-9][0-9][0-9]$/) { left++; if (leftlist == "" ) leftlist = tok; else if (left <= 5) leftlist = leftlist " " tok }
+      if (tok ~ /^(node|namespace|workload|registry|image|tag|crd|webhook|service|chart|pod|pdb|storageclass|apiservice|apigroup|context|server|path|note|role)-[0-9][0-9][0-9][0-9]$/) { left++; if (leftlist == "" ) leftlist = tok; else if (left <= 5) leftlist = leftlist " " tok }
     }
     line = substr(line, RSTART + RLENGTH)
   }
@@ -1182,7 +1185,8 @@ rancher* cattle* fleet* rke2* k3s* harbor* vault* cluster-autoscaler* deschedule
 library jetstack longhornio bitnami* prom kubernetesui argoproj fluxcd kedacore coredns postgres* redis* nginx* busybox alpine pause* envoy* \
 kube-system kube-public kube-node-lease default monitoring logging observability istio-system cattle-system longhorn-system calico-system tigera-operator \
 cert-manager ingress-nginx metallb-system argocd flux-system kyverno gatekeeper-system keda velero external-secrets local-path-storage \
-standard gp2 gp3 local-path longhorn nfs-client"
+standard gp2 gp3 local-path longhorn nfs-client \
+system:* admin edit view cluster-admin"
 PUBLIC_SUFFIXES="k8s.io kubernetes.io x-k8s.io cert-manager.io cilium.io projectcalico.org tigera.io longhorn.io coreos.com istio.io \
 argoproj.io fluxcd.io cattle.io traefik.io containo.us metallb.io external-secrets.io velero.io kyverno.io gatekeeper.sh keda.sh \
 crossplane.io openebs.io rook.io elastic.co jaegertracing.io opentelemetry.io knative.dev linkerd.io kubevirt.io bitnami.com grafana.com \
@@ -1276,11 +1280,11 @@ cmd_collect() {
   fi
 
   section "Permissions"
-  for can in nodes deployments.apps pods poddisruptionbudgets.policy customresourcedefinitions.apiextensions.k8s.io validatingwebhookconfigurations.admissionregistration.k8s.io; do
+  for can in nodes deployments.apps pods poddisruptionbudgets.policy customresourcedefinitions.apiextensions.k8s.io validatingwebhookconfigurations.admissionregistration.k8s.io clusterroles.rbac.authorization.k8s.io; do
     if [ "$(kc auth can-i list "$can" --all-namespaces 2>/dev/null || true)" != "yes" ]; then missing="$missing ${can%%.*}"; fi
   done
   if [ -z "$missing" ]; then
-    okline "Read access to nodes, workloads, pods, disruption budgets, CRDs and webhooks"
+    okline "Read access to nodes, workloads, pods, disruption budgets, CRDs, webhooks and roles"
   else
     warn "No read access to:${missing}. Those parts will be marked not collected."
   fi
@@ -1317,21 +1321,26 @@ cmd_collect() {
   fetch "CronJobs" "$WORK/4-work-CronJob" "$rows" \
     get cronjobs.batch --all-namespaces -o jsonpath='{range .items[*]}@@W{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.apiVersion}{"\t"}{"\t"}{.spec.jobTemplate.spec.template.spec.containers[*].image}{"\t"}{.metadata.labels.helm\.sh/chart}{"\t"}{.metadata.labels.app\.kubernetes\.io/name}{"\t"}{.metadata.labels.app\.kubernetes\.io/version}{"\t"}{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}{"\n"}{end}'
 
-  # Pods: only who owns each pod and whether it is running. Pods with no owner
-  # are kept as "unmanaged"; the rest are only counted.
+  # Pods: only who owns each pod, whether it is running, and whether it has a
+  # gitRepo volume. Pods with no owner are kept as "unmanaged"; the rest are
+  # only counted. The repository address is read only to see that it is there:
+  # the filter keeps the owner's name and drops the address.
   say_start "Pods"
-  kc get pods --all-namespaces -o jsonpath='{range .items[*]}@@P{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.metadata.ownerReferences[0].kind}{"\t"}{.spec.nodeName}{"\t"}{.status.phase}{"\t"}{.metadata.ownerReferences[0].name}{"\n"}{end}' 2>"$WORK/err" \
-     | LC_ALL=C awk -F '\t' -v out="$WORK/5-pods" -v health="$WORK/6-health" -v owners="$WORK/3-owners" 'BEGIN { OFS = "\t" }
+  kc get pods --all-namespaces -o jsonpath='{range .items[*]}@@P{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.metadata.ownerReferences[0].kind}{"\t"}{.spec.nodeName}{"\t"}{.status.phase}{"\t"}{.metadata.ownerReferences[0].name}{"\t"}{.spec.volumes[*].gitRepo.repository}{"\n"}{end}' 2>"$WORK/err" \
+     | LC_ALL=C awk -F '\t' -v out="$WORK/5-pods" -v health="$WORK/6-health" -v owners="$WORK/3-owners" -v gitrepo="$WORK/5-gitrepo" 'BEGIN { OFS = "\t" }
          $1 == "@@P" { total++; if ($4 == "") print "P", $2, $3, $5 > out
                        if ($2 == "kube-system" && $6 != "Running" && $6 != "Succeeded") bad++
                        # A pod of a Deployment is owned by a ReplicaSet named <deployment>-<hash>.
                        k = $4; o = $7
                        if (k == "ReplicaSet") { k = "Deployment"; sub(/-[^-]+$/, "", o) }
                        if ((k == "Deployment" || k == "StatefulSet" || k == "DaemonSet") && o != "" && $5 != "" && !((k, $2, o, $5) in had)) {
-                         had[k, $2, o, $5] = 1; print "O", k, $2, o, $5 > owners } }
-         END { print "Y", "pods_total", total + 0 > health; print "Y", "kube_system_pods_not_running", bad + 0 > health }'
+                         had[k, $2, o, $5] = 1; print "O", k, $2, o, $5 > owners }
+                       if ($8 != "") { gk = k; gn = o; if (gn == "" || gk == "Node") { gk = "Pod"; gn = $3 }
+                         if (!((gk, $2, gn) in gseen)) { gseen[gk, $2, gn] = 1; ng++; print "G", gk, $2, gn > gitrepo } } }
+         END { print "Y", "pods_total", total + 0 > health; print "Y", "kube_system_pods_not_running", bad + 0 > health
+               print "Y", "gitrepo_pods", ng + 0 > health }'
   n=${PIPESTATUS[0]}
-  : >> "$WORK/5-pods"; : >> "$WORK/6-health"; : >> "$WORK/3-owners"
+  : >> "$WORK/5-pods"; : >> "$WORK/6-health"; : >> "$WORK/3-owners"; : >> "$WORK/5-gitrepo"
   if [ "$n" -ne 0 ]; then say_skip "Pods" "$(head -n 1 "$WORK/err" | cut -c 1-110)"; printf 'X\tPods\t%s\n' "$(head -n 1 "$WORK/err" | cut -c 1-110)" >> "$WORK/notes"
   else say_done "Pods" "$(awk -F '\t' '$2 == "pods_total" { print $3 }' "$WORK/6-health") seen, $(count_rows "$WORK/5-pods") without an owner"; fi
   awk -F '\t' 'BEGIN { OFS = "\t" } $8 != "True" { n++ } END { print "Y", "nodes_not_ready", n + 0 }' "$WORK/3-nodes" >> "$WORK/6-health" 2>/dev/null || true
@@ -1355,11 +1364,28 @@ cmd_collect() {
           if (name == "--feature-gates") fg = val; flags = flags (flags == "" ? "" : " ") name }
         print "K", $2, $3, flags, fg }' \
     get pods -n kube-system -l tier=control-plane -o jsonpath='{range .items[*]}@@K{"\t"}{.metadata.labels.component}{"\t"}{.spec.containers[0].image}{"\t"}{.spec.containers[0].command[*]}{"\n"}{end}'
+  # Roles: only the ones that grant pods/exec, pods/attach or pods/portforward
+  # without the verb create are kept (from v1.35 those commands need create).
+  # A refused read is noted, and the check then lists the rule to check by hand.
+  rows='BEGIN { OFS = "\t"; ns_ = split("exec attach portforward", subs, " ") } $1 == "@@Q" { bad = ""
+        for (s = 1; s <= ns_; s++) { men = 0; cr = 0
+          for (f = 5; f <= NF; f++) { split($f, p, "|")
+            if (index(p[1], "\"\"") == 0 && index(p[1], "\"*\"") == 0) continue
+            if (index(p[2], "\"pods/" subs[s] "\"") == 0) continue
+            men = 1; if (index(p[3], "\"create\"") > 0 || index(p[3], "\"*\"") > 0) cr = 1 }
+          if (men && !cr) bad = bad (bad == "" ? "" : " ") "pods/" subs[s] }
+        if (bad != "") print "Q", $2, $3, $4, bad }'
+  fetch "Cluster roles without create for exec" "$WORK/D-croles" "$rows" \
+    get clusterroles.rbac.authorization.k8s.io -o jsonpath='{range .items[*]}@@Q{"\t"}ClusterRole{"\t"}{"\t"}{.metadata.name}{range .rules[*]}{"\t"}{.apiGroups}{"|"}{.resources}{"|"}{.verbs}{end}{"\n"}{end}'
+  fetch "Roles without create for exec" "$WORK/D-roles" "$rows" \
+    get roles.rbac.authorization.k8s.io --all-namespaces -o jsonpath='{range .items[*]}@@Q{"\t"}Role{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{range .rules[*]}{"\t"}{.apiGroups}{"|"}{.resources}{"|"}{.verbs}{end}{"\n"}{end}'
+  printf 'Y\troles_checked\tyes\n' >> "$WORK/6-health"
   info "Not read: Secrets, ConfigMaps, environment variables, logs."
   info "Not available through kubectl: the cgroup version of each node (marked unknown)."
 
   cat "$WORK"/1-cluster "$WORK"/2-api "$WORK"/3-nodes "$WORK"/3-owners "$WORK"/4-work-* "$WORK"/5-pods "$WORK"/6-health \
-      "$WORK"/7-pdb "$WORK"/8-crd "$WORK"/9-hook-v "$WORK"/9-hook-w "$WORK"/A-apisvc "$WORK"/B-sc "$WORK"/C-cp "$WORK"/notes \
+      "$WORK"/7-pdb "$WORK"/8-crd "$WORK"/9-hook-v "$WORK"/9-hook-w "$WORK"/A-apisvc "$WORK"/B-sc "$WORK"/C-cp \
+      "$WORK"/5-gitrepo "$WORK"/D-croles "$WORK"/D-roles "$WORK"/notes \
       > "$WORK/rows" 2>/dev/null || true
 
   section "Masking"
@@ -2024,7 +2050,25 @@ END {
     prows[pt]++
     if (!applies(rel)) continue
 
-    if (ck == "manual") { byhand(i, R[i, "how"]); continue }
+    if (ck == "manual") {
+      # A row may name an automatic test in 'auto'. It runs only when the file
+      # holds that data; otherwise, and in an older plumb, the row is a check
+      # by hand as before.
+      au = R[i, "auto"]
+      if (au == "gitrepo-volumes" && S["health", "gitrepo_pods"] != "" && !missing("pods")) {
+        pran[pt]++
+        for (j = 1; j <= N["gitrepo_volumes"]; j++)
+          finding(i, D["gitrepo_volumes", j, "kind"], D["gitrepo_volumes", j, "namespace"] "/" D["gitrepo_volumes", j, "name"], "uses a gitRepo volume")
+        continue
+      }
+      if (au == "exec-needs-create" && S["health", "roles_checked"] != "" && !missing("role")) {
+        pran[pt]++
+        for (j = 1; j <= N["exec_roles"]; j++)
+          finding(i, D["exec_roles", j, "kind"], (D["exec_roles", j, "namespace"] == "" ? "" : D["exec_roles", j, "namespace"] "/") D["exec_roles", j, "name"], "grants " D["exec_roles", j, "missing_create"] " without create")
+        continue
+      }
+      byhand(i, R[i, "how"]); continue
+    }
 
     if (ck == "upgrade-path") {
       pran[pt]++
