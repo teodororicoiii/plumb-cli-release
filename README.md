@@ -8,7 +8,7 @@ Plumb answers one question: can this cluster go to that Kubernetes version, and 
 
 ## What you need
 
-- `bash`, `kubectl`, `curl`, `git` and `openssl`
+- `bash`, `kubectl`, `curl` and `git`
 - A Plumb account and API key: [sign up](https://app.teodororico.com/signup.html)
 
 ## Install
@@ -16,7 +16,21 @@ Plumb answers one question: can this cluster go to that Kubernetes version, and 
 ```
 git clone https://github.com/teodororicoiii/plumb-cli-release.git
 cd plumb-cli-release
-./plumb configure        # paste the address and the key from your account
+./plumb configure        # the service address and your API key
+```
+
+`plumb configure` asks for two things, both on your account page:
+
+- Service address: `https://api.teodororico.com`
+- API key: starts with `plb_`
+
+On the Free plan you are ready now. Your checks run online, so no rules are needed on your machine.
+
+### Offline mode (Team and Platform plans)
+
+To check on your own machine with no upload, get the signed rules. This also needs `openssl`. Offline mode is not supported on the Free plan.
+
+```
 ./plumb rules update     # get the signed rules
 ./plumb rules status     # shows the rules version and a valid signature
 ```

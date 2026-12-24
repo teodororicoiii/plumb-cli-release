@@ -11,7 +11,9 @@
 # it and fetches the result, "list" asks the service for your account's runs,
 # and "delete" removes one run from the service. All four use https with curl. The only network commands in this
 # script are the three curl calls in the upload section (service_token,
-# service_upload, service_call). Every other command still only prints what it
+# service_upload, service_call). The transaction token is kept for reuse in
+# a file next to the config file, readable only by you, until it expires
+# (PLUMB_KEEP_TOKEN=0 keeps it in memory only). Every other command still only prints what it
 # would do, with short pauses, writes blank data files, and uses no network.
 # The figures those other commands print are sample data.
 #
@@ -19,7 +21,7 @@
 
 set -u
 
-VERSION="0.25.1"
+VERSION="0.26.0"
 PROG="plumb"
 TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
 
@@ -445,11 +447,15 @@ ${B}Options${R}
       --show                Show the saved address, and the key with all but
                             its last four characters hidden
       --remove              Delete the saved configuration from this machine
-  -y, --yes                 Do not ask before replacing or removing
+  -y, --yes                 Do not ask before removing, or before replacing
+                            a saved configuration when there is no terminal
 
-It asks for the address and your key, both from the message we sent you, and
-saves them in a file only you can read:
+It asks for the service address and your API key, both on your Plumb account
+page, and saves them in a file only you can read:
   ${CONFIG_FILE}
+
+When a configuration is already saved, press Enter at either question to keep
+what is there, so you can change only the address or only the key.
 
 The key is typed without being shown and is never accepted on the command
 line, so it does not end up in your shell history.
@@ -457,6 +463,8 @@ line, so it does not end up in your shell history.
 ${B}For automation${R}
   The environment variables PLUMB_ADDRESS and PLUMB_API_KEY, when set, are
   used in place of the file. PLUMB_CONFIG names a different config file.
+  PLUMB_KEEP_TOKEN=0 keeps the transaction token in memory only, so every
+  command asks for a new one (by default it is reused until it expires).
 
 EOT
 }
@@ -757,7 +765,7 @@ host_of() {   # host_of "<https address>"
 }
 
 cmd_configure() {
-  local address="" key="" show=0 remove=0 cfg_dir="" added_https=0
+  local address="" key="" show=0 remove=0 cfg_dir="" added_https=0 old_address="" old_key=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --address)    need_value "$1" $# configure; address="$2"; shift 2 ;;
@@ -791,6 +799,7 @@ cmd_configure() {
     if [ ! -f "$CONFIG_FILE" ]; then info "There is no config file to remove."; printf '\n'; return 0; fi
     if confirm "Remove ${CONFIG_FILE}?"; then
       : > "$CONFIG_FILE" && rm -f "$CONFIG_FILE"
+      forget_token
       okline "Removed. Your key is no longer on this machine."
     else
       info "Nothing was changed."
@@ -800,22 +809,34 @@ cmd_configure() {
   fi
 
   banner "Configure"
-  info "You need two things from the message we sent you: the address and your key."
+  info "You need two things from your Plumb account page: the service address and your API key."
   info "They are saved in ${CONFIG_FILE}, readable only by you."
   printf '\n'
 
+  # With a terminal and a saved configuration, Enter keeps each saved value.
+  # Without a terminal (a key piped in), a saved configuration is replaced
+  # only with --yes, as before.
   if [ -f "$CONFIG_FILE" ]; then
-    if ! confirm "A configuration already exists. Replace it?"; then
+    if [ -t 0 ]; then
+      load_config
+      old_address="$CFG_ADDRESS"; old_key="$CFG_KEY"
+      info "A configuration is saved. Press Enter to keep a value as it is."
+      printf '\n'
+    elif ! confirm "A configuration already exists. Replace it?"; then
       printf '\n'; info "Nothing was changed."; printf '\n'
       return 0
     fi
-    printf '\n'
   fi
 
   if [ -z "$address" ]; then
     [ -t 0 ] || die_usage "Give the address with --address when there is no terminal to ask in." configure
-    printf '  %sAddress%s (https:// is added if you leave it out): ' "$B" "$R"
+    if [ -n "$old_address" ]; then
+      printf '  %sService address%s [%s]: ' "$B" "$R" "$old_address"
+    else
+      printf '  %sService address%s (https:// is added if you leave it out): ' "$B" "$R"
+    fi
     read -r address
+    [ -n "$address" ] || address="$old_address"
   fi
   # https:// is added when the address has no prefix. http:// is refused,
   # because the key must never travel unencrypted.
@@ -830,16 +851,32 @@ cmd_configure() {
 
   # The key is typed without being shown, or piped in when there is no terminal.
   if [ -t 0 ]; then
-    printf '  %sKey%s (not shown as you type): ' "$B" "$R"
+    if [ -n "$old_key" ]; then
+      printf '  %sAPI key%s (starts with plb_, not shown as you type; Enter keeps %s): ' "$B" "$R" "$(hidden_key "$old_key")"
+    else
+      printf '  %sAPI key%s (starts with plb_, not shown as you type): ' "$B" "$R"
+    fi
     read -r -s key
     printf '\n'
+    [ -n "$key" ] || key="$old_key"
   else
     read -r key || true
   fi
   case "$key" in
     *[[:space:]]*) die_usage "The key must not contain spaces." configure ;;
   esac
-  [ "${#key}" -ge 8 ] || die_usage "That key looks too short. Copy it again from the message we sent you." configure
+  [ "${#key}" -ge 8 ] || die_usage "That key looks too short. Copy it again from your Plumb account page." configure
+  case "$key" in
+    plb_*) ;;
+    *) warn "A Plumb API key starts with plb_. If you copied it from your account page, check that nothing at the start was left out." ;;
+  esac
+
+  if [ -n "$old_key" ] && [ "$address" = "$old_address" ] && [ "$key" = "$old_key" ]; then
+    printf '\n'; rule
+    okline "Nothing was changed. The saved address and key stay as they are."
+    printf '\n'
+    return 0
+  fi
 
   cfg_dir="${CONFIG_FILE%/*}"
   [ "$cfg_dir" = "$CONFIG_FILE" ] && cfg_dir="."
@@ -848,6 +885,7 @@ cmd_configure() {
   ( umask 077; printf '# plumb configuration. Keep this file private.\naddress=%s\nkey=%s\n' "$address" "$key" > "$CONFIG_FILE" ) \
     || die_fail "Cannot write '$CONFIG_FILE'."
   chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+  forget_token
 
   printf '\n'
   step "Saving ${CONFIG_FILE}" 5 "only you can read it"
@@ -2604,7 +2642,7 @@ rules_update_real() {
   kv "Service" "$(host_of "$CFG_ADDRESS")"
   kv "API key" "$(hidden_key "$CFG_KEY")"
   service_token || die_fail "${TOKEN_WHY} Nothing was changed."
-  okline "Asking for a transaction token  ${DIM}received${R}"
+  okline "Asking for a transaction token  ${DIM}${TOKEN_NOTE}${R}"
 
   work="$(mktemp -d "${TMPDIR:-/tmp}/plumb-rules.XXXXXX")" || die_fail "Cannot make a temporary folder."
   reply="$work/reply"
@@ -2839,7 +2877,7 @@ check_online() {
     [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
     die_fail "$TOKEN_WHY No transaction token, so nothing was checked. See '${PROG} configure --show'."
   fi
-  say_done "Asking for a transaction token" "received; valid for one hour, kept in memory only"
+  say_done "Asking for a transaction token" "$TOKEN_NOTE"
 
   reply="$(mktemp "${TMPDIR:-/tmp}/plumb-reply.XXXXXX")" || die_fail "Cannot make a temporary file."
   say_start "Asking ${host} to check the run"
@@ -3026,21 +3064,74 @@ safe_for_curl() {
   return 0
 }
 
-# service_token  -> trades the API key for a transaction token and sets TOKEN.
-# The token is valid for one hour and is kept in memory only.
-# Returns 1, with TOKEN_WHY set, when no token was given.
-TOKEN=""; TOKEN_WHY=""
+# The transaction token is valid for about an hour. Asking for one costs the
+# service a little, so it is reused: within one command it stays in memory,
+# and between commands it is kept in a file next to the config file, readable
+# only by you, with the address, a check value of the key, and when it ends.
+# It is used again only for the same address and key, and only while it has
+# more than five minutes left. If the service refuses a reused token, it is
+# thrown away and a new one is asked for, once. PLUMB_KEEP_TOKEN=0 keeps it
+# in memory only. A new 'configure' and 'configure --remove' delete the file.
+
+# token_file  -> where the token is kept between commands
+token_file() {
+  local d="${CONFIG_FILE%/*}"
+  [ "$d" = "$CONFIG_FILE" ] && d="."
+  printf '%s/token' "$d"
+}
+
+# key_tag "<key>"  -> a short check value of the key, so a kept token is only
+# ever used with the key it was given for
+key_tag() { printf '%s' "$1" | cksum | cut -d ' ' -f 1; }
+
+forget_token() { rm -f "$(token_file)" "$(token_file).part" 2>/dev/null || true; TOKEN=""; TOKEN_FOR=""; }
+
+# service_token  -> sets TOKEN: a kept one that is still good, or a new one
+# traded for the API key. Sets TOKEN_NOTE for the screen and TOKEN_KEPT=1
+# when the token was reused. Returns 1, with TOKEN_WHY set, when there is none.
+TOKEN=""; TOKEN_WHY=""; TOKEN_NOTE=""; TOKEN_KEPT=0; TOKEN_FOR=""
 service_token() {
-  local address="${CFG_ADDRESS%/}" answer="" code=""
-  TOKEN=""; TOKEN_WHY=""
-  command -v curl >/dev/null 2>&1 || { TOKEN_WHY="curl is not installed. It is needed to reach the service."; return 1; }
-  case "$address" in https://?*) ;; *) TOKEN_WHY="The address must start with https://"; return 1 ;; esac
-  safe_for_curl "$address" || { TOKEN_WHY="The address holds a character that is not allowed."; return 1; }
-  safe_for_curl "$CFG_KEY" || { TOKEN_WHY="The key holds a character that is not allowed."; return 1; }
+  local address="${CFG_ADDRESS%/}" answer="" code="" file="" now="" life="" ends="" tag="" line=""
+  local t_address="" t_tag="" t_until="" t_token="" dir=""
+  TOKEN_WHY=""; TOKEN_KEPT=0
+  command -v curl >/dev/null 2>&1 || { TOKEN=""; TOKEN_WHY="curl is not installed. It is needed to reach the service."; return 1; }
+  case "$address" in https://?*) ;; *) TOKEN=""; TOKEN_WHY="The address must start with https://"; return 1 ;; esac
+  safe_for_curl "$address" || { TOKEN=""; TOKEN_WHY="The address holds a character that is not allowed."; return 1; }
+  safe_for_curl "$CFG_KEY" || { TOKEN=""; TOKEN_WHY="The key holds a character that is not allowed."; return 1; }
+  tag="$address $(key_tag "$CFG_KEY")"
+  now="$(date +%s)"
+
+  # Already asked for in this command.
+  if [ -n "$TOKEN" ] && [ "$TOKEN_FOR" = "$tag" ]; then
+    TOKEN_KEPT=1; TOKEN_NOTE="already received in this command"
+    return 0
+  fi
+  TOKEN=""; TOKEN_FOR=""
+
+  # Kept from an earlier command.
+  file="$(token_file)"
+  if [ "${PLUMB_KEEP_TOKEN:-1}" != "0" ] && [ -f "$file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        address=*) t_address="${line#*=}" ;;
+        key=*)     t_tag="${line#*=}" ;;
+        until=*)   t_until="${line#*=}" ;;
+        token=*)   t_token="${line#*=}" ;;
+      esac
+    done < "$file"
+    case "$t_until" in ""|*[!0-9]*) t_until=0 ;; esac
+    if [ "$t_address $t_tag" = "$tag" ] && [ $((t_until - now)) -gt 300 ] && safe_for_curl "$t_token"; then
+      TOKEN="$t_token"; TOKEN_FOR="$tag"; TOKEN_KEPT=1
+      TOKEN_NOTE="reused; valid $(( (t_until - now) / 60 )) more minutes"
+      return 0
+    fi
+    rm -f "$file" 2>/dev/null || true
+  fi
+
   answer="$(mktemp "${TMPDIR:-/tmp}/plumb-token.XXXXXX")" || { TOKEN_WHY="Cannot make a temporary file."; return 1; }
   code="$(printf 'header = "X-Plumb-Key: %s"\n' "$CFG_KEY" \
     | curl -sS --max-time 30 -K - -X POST -o "$answer" -w '%{http_code}' "$address/authenticate" 2>/dev/null)" || code=""
-  if [ "$code" = "200" ]; then TOKEN="$(reply_text "$answer" token)"; fi
+  if [ "$code" = "200" ]; then TOKEN="$(reply_text "$answer" token)"; life="$(reply_number "$answer" expires_in)"; fi
   rm -f "$answer"
   case "$code" in
     200)     [ -n "$TOKEN" ] || { TOKEN_WHY="The service answered, but sent no transaction token."; return 1; } ;;
@@ -3048,7 +3139,39 @@ service_token() {
     401|403) TOKEN_WHY="The service did not accept your key."; return 1 ;;
     *)       TOKEN_WHY="The service answered $code when asked for a transaction token."; return 1 ;;
   esac
+  safe_for_curl "$TOKEN" || { TOKEN=""; TOKEN_WHY="The service sent a token that cannot be used."; return 1; }
+  TOKEN_FOR="$tag"
+  TOKEN_NOTE="received; valid for one hour"
+  case "$life" in ""|*[!0-9]*) life=3600 ;; esac
+  ends=$((now + life))
+  if [ "${PLUMB_KEEP_TOKEN:-1}" != "0" ]; then
+    dir="${file%/*}"
+    if [ -d "$dir" ] || { mkdir -p "$dir" 2>/dev/null && chmod 700 "$dir" 2>/dev/null; }; then
+      if ( umask 077; printf '# plumb transaction token. Private; ends by itself.\naddress=%s\nkey=%s\nuntil=%s\ntoken=%s\n' \
+             "$address" "$(key_tag "$CFG_KEY")" "$ends" "$TOKEN" > "$file.part" ) 2>/dev/null \
+         && mv -f "$file.part" "$file" 2>/dev/null; then
+        TOKEN_NOTE="received; valid for one hour, kept for the next commands"
+      else
+        rm -f "$file.part" 2>/dev/null || true
+      fi
+    fi
+  fi
   return 0
+}
+
+# renew_token "<reply file>"  -> after a call with a reused token: true, with
+# a new token in TOKEN, when the service refused that token (401, or 403 with
+# no reason of its own, which is how the token check answers). The kept token
+# is thrown away first.
+renew_token() {
+  [ "$TOKEN_KEPT" -eq 1 ] || return 1
+  case "$SEND_CODE" in
+    401) ;;
+    403) grep -q '"error"' "$1" 2>/dev/null && return 1 ;;
+    *) return 1 ;;
+  esac
+  forget_token
+  service_token
 }
 
 # service_upload "<masked file>" "<reply file>" "<run id>" "<name>" "<note>"
@@ -3057,16 +3180,21 @@ service_token() {
 # number (200 means it worked; empty means the service was not reached).
 SEND_CODE=""
 service_upload() {
-  local address="${CFG_ADDRESS%/}"
-  SEND_CODE=""
-  safe_for_curl "$TOKEN" || return 1
-  SEND_CODE="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
-    | curl -sS --max-time 120 -K - \
-        -H "Content-Type: text/yaml" \
-        -H "X-Plumb-Run-Id: $3" \
-        -H "X-Plumb-Name: $4" \
-        -H "X-Plumb-Note: $5" \
-        --data-binary "@$1" -o "$2" -w '%{http_code}' "$address/upload" 2>/dev/null)" || SEND_CODE=""
+  local address="${CFG_ADDRESS%/}" try=0
+  while :; do
+    SEND_CODE=""
+    safe_for_curl "$TOKEN" || return 1
+    SEND_CODE="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
+      | curl -sS --max-time 120 -K - \
+          -H "Content-Type: text/yaml" \
+          -H "X-Plumb-Run-Id: $3" \
+          -H "X-Plumb-Name: $4" \
+          -H "X-Plumb-Note: $5" \
+          --data-binary "@$1" -o "$2" -w '%{http_code}' "$address/upload" 2>/dev/null)" || SEND_CODE=""
+    try=$((try + 1))
+    if [ "$try" -eq 1 ] && renew_token "$2"; then continue; fi
+    break
+  done
   [ "$SEND_CODE" = "200" ]
 }
 
@@ -3074,12 +3202,17 @@ service_upload() {
 # A call with no file to send, with the transaction token in TOKEN. Saves
 # the service's reply in <reply file> and sets SEND_CODE like service_upload.
 service_call() {
-  local address="${CFG_ADDRESS%/}"
-  SEND_CODE=""
-  safe_for_curl "$TOKEN" || return 1
+  local address="${CFG_ADDRESS%/}" try=0
   safe_for_curl "$2" || return 1
-  SEND_CODE="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
-    | curl -sS --max-time 60 -K - -X "$1" -o "$3" -w '%{http_code}' "$address$2" 2>/dev/null)" || SEND_CODE=""
+  while :; do
+    SEND_CODE=""
+    safe_for_curl "$TOKEN" || return 1
+    SEND_CODE="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
+      | curl -sS --max-time 60 -K - -X "$1" -o "$3" -w '%{http_code}' "$address$2" 2>/dev/null)" || SEND_CODE=""
+    try=$((try + 1))
+    if [ "$try" -eq 1 ] && renew_token "$3"; then continue; fi
+    break
+  done
   [ "$SEND_CODE" = "200" ]
 }
 
@@ -3207,7 +3340,7 @@ upload_real() {
     [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
     die_fail "$TOKEN_WHY No transaction token, so nothing was sent. See '${PROG} configure --show'."
   fi
-  say_done "Asking for a transaction token" "received; valid for one hour, kept in memory only"
+  say_done "Asking for a transaction token" "$TOKEN_NOTE"
 
   # 2. The file goes with the token. The key is not sent again.
   reply="$(mktemp "${TMPDIR:-/tmp}/plumb-reply.XXXXXX")" || die_fail "Cannot make a temporary file."
@@ -3426,7 +3559,7 @@ cmd_delete() {
     [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
     die_fail "$TOKEN_WHY No transaction token, so nothing was deleted. See '${PROG} configure --show'."
   fi
-  say_done "Asking for a transaction token" "received; valid for one hour, kept in memory only"
+  say_done "Asking for a transaction token" "$TOKEN_NOTE"
 
   reply="$(mktemp "${TMPDIR:-/tmp}/plumb-reply.XXXXXX")" || die_fail "Cannot make a temporary file."
   say_start "Deleting the run"
@@ -3518,7 +3651,7 @@ EOT
     [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
     die_fail "$TOKEN_WHY No transaction token, so nothing was fetched. See '${PROG} configure --show'."
   fi
-  say_done "Asking for a transaction token" "received; valid for one hour, kept in memory only"
+  say_done "Asking for a transaction token" "$TOKEN_NOTE"
   say_start "Fetching the report"
   if ! fetch_check_file "$run_id" "$check_id" report "$report.part"; then
     TOKEN=""; rm -f "$report.part"
