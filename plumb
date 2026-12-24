@@ -21,7 +21,7 @@
 
 set -u
 
-VERSION="0.27.0"
+VERSION="0.27.1"
 PROG="plumb"
 TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
 
@@ -118,6 +118,13 @@ kv()      { printf '  %s%-18s%s %s\n' "$GREY" "$1" "$R" "$2"; }
 okline()  { printf '  %s%s%s %s\n' "$GREEN" "$OK_MARK" "$R" "$1"; }
 warn()    { printf '  %s%s%s %s\n' "$GOLD" "$WARN_MARK" "$R" "$1"; }
 next()    { printf '\n%s%s Next:%s %s\n\n' "$BLUE" "$ARROW" "$R" "$1"; }
+# The steps of a run. Online: 1 collect, 2 upload, 3 check, 4 download, 5 unmask.
+# Offline mode: 1 collect, 2 check --local.
+step_done() { okline "${B}Step $1 done:${R} $2"; }     # step_done "<n of m>" "<what is done>"
+next_step() {                                          # next_step "<n>" "<command>" ["<what it does>"]
+  printf '\n%s%s Next, step %s:%s %s\n' "$BLUE" "$ARROW" "$1" "$R" "$2"
+  [ -z "${3:-}" ] || printf '  %s%s%s\n' "$DIM" "$3" "$R"
+}
 
 die_usage() {  # die_usage "<message>" ["<command>"]
   printf '%s%s %s%s\n' "$RED" "$ERR_MARK" "$1" "$R" >&2
@@ -1195,7 +1202,7 @@ PUBLIC_REGISTRIES="registry.k8s.io k8s.gcr.io docker.io index.docker.io quay.io 
 
 cmd_collect() {
   local context="" kubeconfig="" dir="." verify=0 force=0 label="" run_id="" debug=0
-  local ctx="" server="" version="" platform="" can="" missing="" rows="" names=0 when="" n=0
+  local ctx="" server="" version="" platform="" can="" missing="" rows="" names=0 when="" n=0 where=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --context)     need_value "$1" $# collect; context="$2"; shift 2 ;;
@@ -1437,13 +1444,28 @@ cmd_collect() {
 
   printf '\n'; rule
   log_event "$dir" "$run_id" collected "$label"
-  okline "Collected. Three files are now in ${dir}"
+  # Rules on this machine mean offline mode is set up: the local check is
+  # step 2. Otherwise the online path is the main one.
+  RULES_FILE=""
+  where="$dir"; [ "$dir" != "." ] || where="this folder"
+  if find_rules "" quiet; then
+    step_done "1 of 2" "your cluster was read. Three files are now in ${where}."
+  else
+    step_done "1 of 5" "your cluster was read. Three files are now in ${where}."
+  fi
   kv "Run ID" "${B}${run_id}${R}  ${DIM}note it in your change ticket${R}"
   kv "Send" "$F_MASKED"
   kv "Keep" "$F_REFERENCE"
   kv "Keep" "$F_UNMASKED"
   info "Open the masked file in a text editor and check it before you send anything."
-  next "${PROG} upload ${run_id}"
+  if [ -n "$RULES_FILE" ]; then
+    next_step 2 "${PROG} check ${run_id} --local --target <version>" "checks on this laptop only, nothing is sent"
+    info "For the online report instead: ${PROG} upload ${run_id}"
+  else
+    next_step 2 "${PROG} upload ${run_id}" "sends the masked file to the service"
+    info "Offline mode (Team and Platform plans): ${PROG} check ${run_id} --local --target <version>"
+  fi
+  printf '\n'
 }
 
 # ---------------------------------------------------------------- list
@@ -1469,7 +1491,7 @@ log_field() {
 is_run_id() { [ -n "$1" ] && [ "$(run_id_in "$1")" = "$1" ]; }
 
 # run_status "<folder>" "<run id>"  -> sets RUN_STATUS and RUN_NEXT
-RUN_STATUS=""; RUN_NEXT=""
+RUN_STATUS=""; RUN_NEXT=""; RUN_STEP=""
 run_status() {
   local d="$1" id="$2" f="" unmasked=0 report=0 report_name="" sent="" lt="" checked=""
   for f in "$d"/*"$id"*-unmasked-*; do [ -e "$f" ] && unmasked=1; done
@@ -1495,23 +1517,29 @@ run_status() {
     local_verdict "$f"
     checked="checked ${lt#* }: $VERDICT"
   fi
+  RUN_STEP=""
   if [ "$unmasked" -eq 1 ] || [ -n "$(log_field "$d" "$id" unmasked 3)" ]; then
     RUN_STATUS="Unmasked"; RUN_NEXT="done"
   elif [ "$report" -eq 1 ]; then
-    RUN_STATUS="Report downloaded"; RUN_NEXT="${PROG} unmask -r KEEP-reference-$id.yaml -i ${report_name}"
+    RUN_STATUS="Report downloaded"; RUN_STEP=5; RUN_NEXT="${PROG} unmask -r KEEP-reference-$id.yaml -i ${report_name}"
   elif [ "$CHECK_STATE" = "ready" ]; then
     RUN_STATUS="Ready for ${CHECK_TARGET}"; RUN_NEXT="${PROG} summary $id"
   elif [ "$CHECK_STATE" = "checking" ]; then
     RUN_STATUS="Checking for ${CHECK_TARGET}"; RUN_NEXT="${PROG} status $id   ${DIM}again in a moment${R}"
   elif [ "$sent" = "uploaded" ]; then
-    if [ -n "$checked" ]; then
+    if [ -n "$checked" ] && [ "${lt%% *}" = "onlinecheck" ]; then
+      RUN_STATUS="Uploaded, $checked"; RUN_STEP=4; RUN_NEXT="${PROG} download $id"
+    elif [ -n "$checked" ]; then
       RUN_STATUS="Uploaded, $checked"; RUN_NEXT="${PROG} summary $id"
     else
-      RUN_STATUS="Uploaded, not checked yet"; RUN_NEXT="${PROG} check $id --target <version>"
+      RUN_STATUS="Uploaded, not checked yet"; RUN_STEP=3; RUN_NEXT="${PROG} check $id --target <version>"
     fi
   else
-    if [ -n "$checked" ]; then RUN_STATUS="Collected, $checked"; else RUN_STATUS="Collected"; fi
-    RUN_NEXT="${PROG} upload $id"
+    if [ -n "$checked" ]; then
+      RUN_STATUS="Collected, $checked"; RUN_NEXT="${PROG} summary $id"
+    else
+      RUN_STATUS="Collected"; RUN_STEP=2; RUN_NEXT="${PROG} upload $id"
+    fi
   fi
 }
 
@@ -1711,7 +1739,9 @@ cmd_list() {
       section "Checks here"
       show_checks_here "$dir" "$want"
       show_run_files "$dir" "$want"
-      if [ "$RUN_NEXT" = "done" ]; then printf '\n'; else next "$RUN_NEXT"; fi
+      if [ "$RUN_NEXT" = "done" ]; then printf '\n'
+      elif [ -n "$RUN_STEP" ]; then next_step "$RUN_STEP" "$RUN_NEXT"; printf '\n'
+      else next "$RUN_NEXT"; fi
       return 0
     fi
     if [ "$here" -eq 0 ] && [ "$there" -eq 0 ]; then
@@ -1748,7 +1778,8 @@ cmd_list() {
     fi
     if [ "$mode" = "both" ] && [ "$here" -eq 1 ]; then show_run_files "$dir" "$want"; fi
     rm -f "$remote"
-    if [ "$here" -eq 1 ] && [ "$RUN_NEXT" != "done" ]; then next "$RUN_NEXT"; else printf '\n'; fi
+    if [ "$here" -eq 1 ] && [ "$RUN_NEXT" != "done" ] && [ -n "$RUN_STEP" ]; then next_step "$RUN_STEP" "$RUN_NEXT"; printf '\n'
+    elif [ "$here" -eq 1 ] && [ "$RUN_NEXT" != "done" ]; then next "$RUN_NEXT"; else printf '\n'; fi
     return 0
   fi
 
@@ -2585,8 +2616,7 @@ show_local() {
   if [ "$online" -eq 1 ]; then
     info "An online check covers what the masked file and the rules table can answer."
     info "It is the same check as 'check --local'. Add-ons are not checked yet."
-    info "Names are placeholders. Put your real names back with '${PROG} unmask'."
-    info "The HTML report of this check: ${PROG} download ${run_id} --dir <folder to save in>"
+    info "Names are placeholders. Step 5 puts your real names back, on this machine."
   else
     info "A local check covers what the collected file and the rules table can answer."
     info "It does not check add-ons, and it does not use a run."
@@ -2594,12 +2624,24 @@ show_local() {
   if [ "$kind" = "unmasked" ]; then
     warn "This result and the to-do file contain real names. Do not send them outside your organisation."
   fi
-  if [ "$fresh" -eq 1 ] || [ "$fresh" -eq 2 ]; then
+  if [ "$fresh" -eq 2 ]; then
+    printf '\n'
+    if [ -f "$todos" ]; then step_done "3 of 5" "the check is finished, and the to-do file is here: ${todos#./}"
+    else step_done "3 of 5" "the check is finished."; fi
+    next_step 4 "${PROG} download ${run_id}" "gets the full HTML report"
+    info "Tip: ${PROG} summary ${run_id} shows this result again at any time."
+    printf '\n'
+  elif [ "$fresh" -eq 1 ]; then
+    printf '\n'
     if [ "$kind" = "masked" ] && [ -f "$dir/KEEP-reference-$run_id.yaml" ] && [ -f "$todos" ] \
        && grep -q -E '[a-z]+-[0-9]{4}' "$todos" 2>/dev/null; then
+      okline "${B}The check is done.${R} The to-do file has placeholders, because the masked file was checked."
       next "${PROG} unmask -r KEEP-reference-$run_id.yaml -i ${todos##*/}"
     else
-      next "${PROG} summary ${run_id}   ${DIM}shows this result again${R}"
+      step_done "2 of 2" "open ${todos#./}; it already has real names."
+      info "After fixing: ${PROG} collect, to check again."
+      info "Tip: ${PROG} summary ${run_id:-<run id>} shows this result again at any time."
+      printf '\n'
     fi
   else
     printf '\n'
@@ -2779,7 +2821,8 @@ rules_update_real() {
     info "To use the new ones: ${PROG} check --local --target <version> --rules $dest"
     printf '\n'
   else
-    next "${PROG} rules status"
+    info "Offline mode is ready. Check with: ${PROG} rules status"
+    next "${PROG} collect   ${DIM}then: ${PROG} check <run id> --local --target <version>${R}"
   fi
 }
 
@@ -2938,7 +2981,7 @@ check_online() {
       200)     die_fail "The service answered, but sent no check ID. See whether a check was made: ${PROG} list ${run_id}" ;;
       401|403) die_fail "The service refused the check (answer $code). ${message:-The transaction token or the key was not accepted.}" ;;
       404)     if [ "$message" = "Not Found" ]; then die_fail "The service has no online check yet (answer 404). It may be an older deploy. On this machine: ${PROG} check ${run_id} --target ${target} --local"; fi
-               die_fail "The service has no run ${run_id} for your account. Send it first: ${PROG} upload ${run_id}" ;;
+               die_fail "The service has no run ${run_id} for your account. Do step 2 first: ${PROG} upload ${run_id}" ;;
       *)       die_fail "${message:-The service answered $code.} Nothing was checked." ;;
     esac
   fi
@@ -3082,8 +3125,10 @@ cmd_check() {
     step "Building the report" 8
     log_event "$dir" "$run_id" ready "$TARGET"
     printf '\n'; rule
-    okline "Ready. v${CUR_VERSION} ${ARROW} v${TARGET} has been checked."
-    next "${PROG} summary ${run_id}"
+    step_done "3 of 5" "v${CUR_VERSION} ${ARROW} v${TARGET} has been checked."
+    next_step 4 "${PROG} download ${run_id}" "gets the full HTML report"
+    info "Tip: ${PROG} summary ${run_id} shows this result again at any time."
+    printf '\n'
   else
     printf '\n'; rule
     okline "Check started. It runs in the background; most finish in minutes."
@@ -3433,8 +3478,9 @@ upload_real() {
 
   printf '\n'; rule
   log_event "$dir" "$run_id" uploaded "$name" "$describe"
-  okline "Sent. Your reference file and unmasked copy never left this machine."
-  next "${PROG} check ${run_id} --target <version>"
+  step_done "2 of 5" "the masked file is on the service. Your reference file and unmasked copy never left this machine."
+  next_step 3 "${PROG} check ${run_id} --target <version>" "checks the cluster against the version you want to reach"
+  printf '\n'
 }
 
 cmd_upload() {
@@ -3548,9 +3594,9 @@ cmd_upload() {
 
   printf '\n'; rule
   log_event "$dir" "$run_id" uploaded "$name" "$describe"
-  okline "Sent. Your reference file and unmasked copy never left this machine."
-  info "Nothing is checked yet. Next, say which version you want to go to."
-  next "${PROG} check ${run_id} --target <version>"
+  step_done "2 of 5" "the masked file is on the service. Your reference file and unmasked copy never left this machine."
+  next_step 3 "${PROG} check ${run_id} --target <version>" "checks the cluster against the version you want to reach"
+  printf '\n'
 }
 
 # ---------------------------------------------------------------- delete
@@ -3663,7 +3709,7 @@ download_online() {
   if [ "$rc" -ne 0 ]; then
     rm -f "$list"
     [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
-    [ "$rc" -ne 2 ] || die_fail "The service has no run ${run_id} for your account. Send it first: ${PROG} upload ${run_id}"
+    [ "$rc" -ne 2 ] || die_fail "The service has no run ${run_id} for your account. Do step 2 first: ${PROG} upload ${run_id}"
     die_fail "$REMOTE_WHY Nothing was downloaded."
   fi
   # The latest finished check; with --target, the latest against that version.
@@ -3675,9 +3721,9 @@ EOT
   if ! [[ "$check_id" =~ $cre ]] || ! [[ "$target" =~ $vre ]]; then
     [ "$IS_TTY" -eq 1 ] && printf '\r\033[K'
     if [ -n "$3" ]; then
-      die_fail "The service has no finished check of run ${run_id} against v${3#v}. Ask first: ${PROG} check ${run_id} --target ${3#v}"
+      die_fail "The service has no finished check of run ${run_id} against v${3#v}. Do step 3 first: ${PROG} check ${run_id} --target ${3#v}"
     fi
-    die_fail "The service has no finished check of run ${run_id}. Ask first: ${PROG} check ${run_id} --target <version>"
+    die_fail "The service has no finished check of run ${run_id}. Do step 3 first: ${PROG} check ${run_id} --target <version>"
   fi
   say_done "Asking ${host} for the checks of this run" "the latest is ${check_id}"
   kv "Check ID" "$check_id"
@@ -3729,12 +3775,14 @@ EOT
 
   printf '\n'; rule
   log_event "$dir" "$run_id" downloaded "$target"
-  okline "Downloaded to ${dir}. Open ${report} in a browser."
-  info "Names in it are placeholders. The service made the report from your masked file."
+  step_done "4 of 5" "the report is here, with masked names: ${report}"
+  info "The service made it from your masked file, so names in it are placeholders."
   if [ -f "$dir/KEEP-reference-${run_id}.yaml" ]; then
-    next "${PROG} unmask -r KEEP-reference-${run_id}.yaml -i ${report##*/}"
+    next_step 5 "${PROG} unmask -r KEEP-reference-${run_id}.yaml -i ${report##*/}" "puts your real names back, on this laptop only"
+    [ ! -f "$todos" ] || info "Same for the to-do file: ${PROG} unmask -r KEEP-reference-${run_id}.yaml -i ${todos##*/}"
+    printf '\n'
   else
-    info "To put real names back: ${PROG} unmask -r <your KEEP-reference file> -i ${report}"
+    next_step 5 "${PROG} unmask -r <your KEEP-reference file> -i ${report}" "puts your real names back, on the laptop that holds the reference file"
     printf '\n'
   fi
 }
@@ -3808,8 +3856,9 @@ cmd_download() {
 
   printf '\n'; rule
   log_event "$dir" "$run_id" downloaded "$target"
-  okline "Downloaded to ${dir}"
-  next "${PROG} unmask -r KEEP-reference-${run_id}.yaml -i ${report}"
+  step_done "4 of 5" "the report is here, with masked names: ${report}"
+  next_step 5 "${PROG} unmask -r KEEP-reference-${run_id}.yaml -i ${report}" "puts your real names back, on this laptop only"
+  printf '\n'
 }
 
 # ---------------------------------------------------------------- summary
@@ -3836,7 +3885,7 @@ summary_remote() {
   service_runs "$list" "$run_id" || rc=$?
   if [ "$rc" -ne 0 ]; then
     rm -f "$list"
-    [ "$rc" -ne 2 ] || die_fail "The service has no run ${run_id} for your account. Send it first: ${PROG} upload ${run_id}"
+    [ "$rc" -ne 2 ] || die_fail "The service has no run ${run_id} for your account. Do step 2 first: ${PROG} upload ${run_id}"
     die_fail "$REMOTE_WHY"
   fi
   picked="$(pick_check "$list" "$run_id" "$target")"
@@ -3848,7 +3897,7 @@ EOT
     if [ -n "$target" ]; then
       die_fail "The service has no finished check of run ${run_id} against v${target}. Ask first: ${PROG} check ${run_id} --target ${target}"
     fi
-    die_fail "The service has no finished check of run ${run_id}. Ask first: ${PROG} check ${run_id} --target <version>"
+    die_fail "The service has no finished check of run ${run_id}. Do step 3 first: ${PROG} check ${run_id} --target <version>"
   fi
   res="$(mktemp "${TMPDIR:-/tmp}/plumb-result.XXXXXX")" || die_fail "Cannot make a temporary file."
   if ! service_token; then rm -f "$res"; die_fail "$TOKEN_WHY No transaction token, so nothing was fetched."; fi
@@ -4192,7 +4241,11 @@ cmd_unmask() {
 
   printf '\n'; rule
   case "$output" in */*) log_event "${output%/*}" "$in_id" unmasked ;; *) log_event "." "$in_id" unmasked ;; esac
-  okline "Unmasked. The input file was not changed."
+  case "$type" in
+    html) step_done "5 of 5" "open ${output} in your browser. The input file was not changed." ;;
+    csv)  step_done "5 of 5" "open ${output} in a spreadsheet. The input file was not changed." ;;
+    *)    okline "Unmasked. The input file was not changed." ;;
+  esac
   warn "The output contains real names. Do not send it outside your organisation."
   printf '\n'
 }
