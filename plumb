@@ -21,7 +21,7 @@
 
 set -u
 
-VERSION="0.29.9"
+VERSION="0.29.10"
 PROG="plumb"
 TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
 
@@ -311,61 +311,32 @@ usage_check() {
 
 ${B}${PROG} check${R}  ${DOT} can this cluster go to a target version?
 
-${B}Usage${R}
-  ${PROG} check [<run id>] -t <version> [-y]                           online
-  ${PROG} check [<run id>] -t <version> --local [-d <folder>] [--rules <file>] [-i <file>]
+  ${PROG} check -t 1.38            online: on the service, after '${PROG} upload'
+  ${PROG} check -t 1.38 --local    local: on this machine, nothing is sent
+
+                 ${B}ONLINE${R}                       ${B}LOCAL${R}
+  Plan           all plans, uses one check    Platform
+  Rules          the service's copy           rules.yaml on this machine
+  Names shown    placeholders                 your real names
+  You get        result, to-do file,          result, to-do file
+                 HTML report (download)
+
+${B}Result${R}
+  BLOCKED            fix something first       exit code 3
+  REVIEW NEEDED      check some items by hand  exit code 0
+  NO BLOCKERS FOUND  nothing serious found     exit code 0
 
 ${B}Options${R}
-  <run id>               Which run to check. Without it: the only run in
-                         this folder
-  -t, --target <version> The version you want to go to, such as 1.35.
-                         Required. In a terminal, ${PROG} asks if it is missing
-      --wait             Not needed any more: the online check answers at
-                         once. Accepted and ignored
-  -y, --yes              Never ask; a missing target is then an error
+  <run id>               Which run to check, if this folder has more than one
+  -t, --target <version> The version you want to go to
+  -y, --yes              Never ask questions
 
-${B}Local check${R}  ${DIM}(real)${R}
-  -d, --dir <folder>     Where your collected files are (default: this
-                         folder). Only for --local: an online check is made
-                         by the service and reads no folder
-      --local            Check on this machine, from the rules table only.
-                         Nothing is sent, no upload is needed, no run is used
-      --rules <file>     The rules table. Without it ${PROG} looks for
-                         rules.yaml in this folder, beside ${PROG}, then in
-                         ~/.plumb, or takes the path in PLUMB_RULES
-  -i, --input <file>     Check this collected file instead of a run ID
+${B}Only with --local${R}
+  -d, --dir <folder>     Folder with your collected files (default: this one)
+  -i, --input <file>     Check this file instead of a run ID
+      --rules <file>     Use this rules file
 
-${B}Online or local${R}
-  Both run the same check, from the rules table, and end with a verdict:
-  BLOCKED (a critical or high item was found; exit code 3), REVIEW NEEDED
-  (critical or high items to check by hand; exit code 0) or NO BLOCKERS
-  FOUND (exit code 0).
-
-  Online   no flag. Real once '${PROG} configure' has saved an address and a
-           key; until then an echo that prints sample steps. The service
-           checks the masked file that '${PROG} upload' sent, with its own
-           copy of the rules, and keeps the check under the run with a check
-           ID. ${PROG} shows the result and keeps it, with the to-do file
-           todos-<run id>-to-<version>.csv, in the folder you are in. Fetch
-           the HTML report to any folder: ${PROG} download <run id> -d <folder>. Names are placeholders; put the
-           real ones back with '${PROG} unmask'. Add-ons in Plumb's add-ons table
-           are checked against the Kubernetes versions each project lists.
-  Local    --local. Nothing is sent and no upload is needed.
-           It runs here, on KEEP-unmasked-<run id>.yaml, so the result shows
-           your real names: the points of the pre-flight check that the
-           rules table covers. It also writes the findings to
-           todos-<run id>-to-<version>-local.csv. See it again any time
-           with: ${PROG} summary
-
-Your cluster's current version is already in the collected file. The same
-run can be checked against other versions without collecting again.
-
-${B}Examples${R}
-  ${PROG} check PLB-7K3Q-9F2A --target 1.35
-  ${PROG} check PLB-7K3Q-9F2A -t 1.33 --wait
-  ${PROG} check --target 1.35 --local
-  ${PROG} check PLB-7K3Q-9F2A -t 1.35 --local -d output
-  ${PROG} check -t 1.32 --local -i UPLOAD-masked-PLB-7K3Q-9F2A.yaml   ${DIM}placeholders, safe to show others${R}
+Next: '${PROG} download' for the HTML report, '${PROG} unmask' for real names.
 
 EOT
 }
