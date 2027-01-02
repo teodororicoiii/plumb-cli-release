@@ -21,7 +21,7 @@
 
 set -u
 
-VERSION="0.29.8"
+VERSION="0.29.9"
 PROG="plumb"
 TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
 
@@ -547,8 +547,10 @@ Every list shows the same columns:
   REMOTE CHECK  the latest check made on the service, such as 1.35: review,
                 or not checked yet, upload incomplete, deleting, refused.
                 With --local it is the copy saved here, marked (saved).
-"-" means none. "not shown" means the list left that part out: --remote does
-not read this folder, and --local does not ask the service. The service lists runs of the whole account.
+"-" means none; a run that was never sent has no remote check.
+"not shown" means the list left that part out: --remote does not read this
+folder, and --local does not ask the service.
+The service lists runs of the whole account.
 
 ${B}Examples${R}
   ${PROG} list
@@ -1824,7 +1826,7 @@ show_run_remote() {
 cmd_list() {
   local dir="." dir_given=0 want="" ids="" id="" f="" label="" when="" count=0
   local mode="" set_up=0 host="" remote="" remote_ok=0 remote_why="" rc=0 here=0 there=0
-  local kind="" state="" uploaded="" name="" cut="" rows="" on=0 here_state="" saved=0 hidden=0
+  local kind="" state="" uploaded="" name="" cut="" rows="" on=0 here_state="" saved=0 hidden=0 sent=""
   while [ $# -gt 0 ]; do
     case "$1" in
       -d|--dir)    need_value "$1" $# list; dir="$2"; dir_given=1; shift 2 ;;
@@ -1968,7 +1970,10 @@ cmd_list() {
         [ -n "$label" ] || label="$(remote_field "$remote" "$id" 12)"
         [ "$state" = "-" ] || on=1
       fi
-      row_line "$id" "$label" "$when" "$(run_mode "$dir" "$id" "$on")" "$(last_step "$dir" "$id")" "$(local_check_cell "$dir" "$id")" "$state" >> "$rows"
+      sent="$(run_mode "$dir" "$id" "$on")"
+      # A run that was never sent has no check on the service: none, not "not shown".
+      if [ "$sent" = "offline" ]; then state="-"; fi
+      row_line "$id" "$label" "$when" "$sent" "$(last_step "$dir" "$id")" "$(local_check_cell "$dir" "$id")" "$state" >> "$rows"
     done
   fi
   # Runs the service holds that have no files in this folder.
