@@ -1820,7 +1820,7 @@ show_run_remote() {
 cmd_list() {
   local dir="." dir_given=0 want="" ids="" id="" f="" label="" when="" count=0
   local mode="" set_up=0 host="" remote="" remote_ok=0 remote_why="" rc=0 here=0 there=0
-  local kind="" state="" uploaded="" by="" name="" cut="" lw=12
+  local kind="" state="" uploaded="" name="" cut="" rows="" on=0 here_state=""
   while [ $# -gt 0 ]; do
     case "$1" in
       -d|--dir)    need_value "$1" $# list; dir="$2"; dir_given=1; shift 2 ;;
@@ -1933,98 +1933,133 @@ cmd_list() {
     return 0
   fi
 
-  # ---- every run, this folder only
+  # ---- every run: one table for list, list --local and list --remote (0.29.7).
+  # The same six columns every time; the flag only decides which sources are read.
+  # A column whose source was not read says so ("not asked", "not read").
   if [ "$mode" = "local" ]; then
     banner_note "Runs in ${dir}" "It reads this folder only. The service is not asked."
-    if [ -z "$ids" ]; then
-      info "No runs here yet."
-      next "${PROG} collect"
-      return 0
-    fi
-    # The label column is as wide as the longest label (at least 12), so a long
-    # label does not push the date out of line. Labels are at most 40 characters.
-    lw=12
-    for id in $ids; do
-      label="$(log_field "$dir" "$id" collected 4)"
-      [ "${#label}" -le "$lw" ] || lw="${#label}"
-    done
-    printf '  %s%-15s %-*s %-17s %s%s\n' "$GREY" "RUN ID" "$lw" "LABEL" "COLLECTED" "STATUS" "$R"
+  elif [ "$mode" = "remote" ]; then
+    banner_real "Runs on ${host}" "it asks ${host} for your account's runs. Your key is sent once, for a one-hour token."
+    printf '\n'
+  else
+    banner_real "Runs in ${dir} and on ${host}" "it asks ${host} for your account's runs. Your key is sent once, for a one-hour token."
+    printf '\n'
+    [ "$remote_ok" -eq 1 ] || { warn "The service was not asked: $remote_why"; info "Showing this folder only."; printf '\n'; }
+  fi
+  rows="$(mktemp "${TMPDIR:-/tmp}/plumb-list.XXXXXX")" || die_fail "Cannot make a temporary file."
+  # Runs with files in this folder.
+  if [ "$mode" != "remote" ]; then
     for id in $ids; do
       run_status "$dir" "$id"
       label="$(log_field "$dir" "$id" collected 4)"
       when="$(log_field "$dir" "$id" collected 3)"
-      printf '  %s%-15s%s %-*s %-17s %s\n' "$B" "$id" "$R" "$lw" "${label:--}" "${when:--}" "$RUN_STATUS"
-      count=$((count + 1))
-    done
-    printf '\n'
-    info "$count run(s) in this folder. For one run: ${PROG} list <run id>"
-    if [ "$set_up" -eq 1 ]; then
-      info "The service was not asked (--local). For both: ${PROG} list"
-    else
-      info "Only this folder is shown: ${PROG} is not set up for the service ('${PROG} configure')."
-    fi
-    printf '\n'
-    return 0
-  fi
-
-  # ---- every run, the service only
-  if [ "$mode" = "remote" ]; then
-    banner_real "Runs on ${host}" "it asks ${host} for your account's runs. Your key is sent once, for a one-hour token."
-    printf '\n'
-    while IFS=$'\t' read -r kind id _ _ uploaded by _ _ _ _ _ name; do
-      [ "$kind" = "R" ] || continue
-      if [ "$count" -eq 0 ]; then
-        printf '  %s%-15s %-21s %-12s %-31s %s%s\n' "$GREY" "RUN ID" "UPLOADED" "BY" "STATUS" "NAME" "$R"
+      on=0
+      if [ "$mode" = "local" ] || [ "$remote_ok" -ne 1 ]; then
+        state="not asked"
+      else
+        state="$(remote_cell "$remote" "$id")"
+        [ -n "$label" ] || label="$(remote_field "$remote" "$id" 12)"
+        [ "$state" = "Not on the service" ] || on=1
       fi
-      if [ "$uploaded" = "-" ]; then when="-"; else when="$(short_time "$uploaded")"; fi
-      printf '  %s%-15s%s %-21s %-12s %-31s %s\n' "$B" "$id" "$R" "$when" "$by" "$(remote_cell "$remote" "$id")" "$name"
-      count=$((count + 1))
-    done < "$remote"
-    rm -f "$remote"
-    if [ "$count" -eq 0 ]; then
-      info "The service holds no runs for your account."
-      next "${PROG} upload"
-      return 0
-    fi
-    printf '\n'
-    info "$count run(s) on the service. For one run: ${PROG} list <run id> --remote"
-    [ -z "$cut" ] || warn "The service listed $cut runs and has more. Older ones are not shown."
-    info "This folder was not read (--remote). For both: ${PROG} list"
-    printf '\n'
-    return 0
+      row_line "$id" "$label" "$when" "$(run_mode "$dir" "$id" "$on")" "$RUN_STATUS" "$state" >> "$rows"
+    done
   fi
-
-  # ---- every run, here and on the service, side by side
-  banner_real "Runs in ${dir} and on ${host}" "it asks ${host} for your account's runs. Your key is sent once, for a one-hour token."
-  printf '\n'
-  [ "$remote_ok" -eq 1 ] || { warn "The service was not asked: $remote_why"; info "Showing this folder only."; printf '\n'; }
-  printf '  %s%-15s %-32s %-31s %s%s\n' "$GREY" "RUN ID" "HERE" "SERVICE" "LABEL or NAME" "$R"
-  for id in $ids; do
-    run_status "$dir" "$id"
-    label="$(log_field "$dir" "$id" collected 4)"
-    [ -n "$label" ] || label="$(remote_field "$remote" "$id" 12)"
-    if [ "$remote_ok" -eq 1 ]; then state="$(remote_cell "$remote" "$id")"; else state="not asked"; fi
-    printf '  %s%-15s%s %-32s %-31s %s\n' "$B" "$id" "$R" "$RUN_STATUS" "$state" "${label:--}"
-    count=$((count + 1))
-  done
   # Runs the service holds that have no files in this folder.
-  while IFS=$'\t' read -r kind id _ _ _ _ _ _ _ _ _ name; do
-    [ "$kind" = "R" ] || continue
-    case " $ids " in *" $id "*) continue ;; esac
-    printf '  %s%-15s%s %-32s %-31s %s\n' "$B" "$id" "$R" "No files here" "$(remote_cell "$remote" "$id")" "$name"
-    count=$((count + 1))
-  done < "$remote"
-  rm -f "$remote"
-  printf '\n'
+  if [ "$mode" != "local" ] && [ "$remote_ok" -eq 1 ]; then
+    while IFS=$'\t' read -r kind id _ _ uploaded _ _ _ _ _ _ name; do
+      [ "$kind" = "R" ] || continue
+      case " $ids " in *" $id "*) continue ;; esac
+      if [ "$uploaded" = "-" ]; then when=""; else when="$(short_time "$uploaded")"; fi
+      if [ "$mode" = "remote" ]; then here_state="not read"; else here_state="No files here"; fi
+      row_line "$id" "$name" "$when" "online" "$here_state" "$(remote_cell "$remote" "$id")" >> "$rows"
+    done < "$remote"
+  fi
+  [ -z "$remote" ] || rm -f "$remote"
+  count="$(awk 'END { print NR }' "$rows")"
   if [ "$count" -eq 0 ]; then
-    info "No runs here, and none on the service."
-    next "${PROG} collect"
+    rm -f "$rows"
+    case "$mode" in
+      local)  info "No runs here yet."; next "${PROG} collect" ;;
+      remote) info "The service holds no runs for your account."; next "${PROG} upload" ;;
+      *)      printf '\n'; info "No runs here, and none on the service."; next "${PROG} collect" ;;
+    esac
     return 0
   fi
-  info "$count run(s). For one run: ${PROG} list <run id>"
-  [ -z "$cut" ] || warn "The service listed $cut runs and has more. Older ones are not shown."
-  info "This folder only: ${PROG} list --local    The service only: ${PROG} list --remote"
+  show_rows "$rows"
+  rm -f "$rows"
   printf '\n'
+  info "MODE: offline = checked on this machine only, online = sent to the service, both = checked both ways."
+  case "$mode" in
+    local)
+      info "$count run(s) in this folder. For one run: ${PROG} list <run id>"
+      if [ "$set_up" -eq 1 ]; then
+        info "The service was not asked (--local). For both: ${PROG} list"
+      else
+        info "Only this folder is shown: ${PROG} is not set up for the service ('${PROG} configure')."
+      fi ;;
+    remote)
+      info "$count run(s) on the service. For one run: ${PROG} list <run id> --remote"
+      [ -z "$cut" ] || warn "The service listed $cut runs and has more. Older ones are not shown."
+      info "This folder was not read (--remote). For both: ${PROG} list" ;;
+    *)
+      info "$count run(s). For one run: ${PROG} list <run id>"
+      [ -z "$cut" ] || warn "The service listed $cut runs and has more. Older ones are not shown."
+      info "This folder only: ${PROG} list --local    The service only: ${PROG} list --remote" ;;
+  esac
+  printf '\n'
+}
+
+# row_line <id> <label> <date> <mode> <this machine> <service>  -> one tab-separated
+# row for show_rows. An empty value becomes "-", because read merges empty fields.
+row_line() {
+  local v="" out="" i=0
+  for v in "$@"; do
+    [ -n "$v" ] || v="-"
+    v="$(printf '%s' "$v" | tr '\t' ' ')"
+    if [ "$i" -eq 0 ]; then out="$v"; else out="$out	$v"; fi
+    i=$((i + 1))
+  done
+  printf '%s\n' "$out"
+}
+
+# run_mode <folder> <run id> <on the service 0|1>  -> offline, online, both or -
+# offline: a check was made on this machine (check --local) and nothing was sent.
+# online: the run was uploaded or checked on the service. both: the two.
+run_mode() {
+  local d="$1" id="$2" on="$3" off=0 f=""
+  if [ -f "$d/$RUNS_LOG" ]; then
+    if [ -n "$(awk -F '\t' -v id="$id" '$1 == id && $2 == "localcheck" { print 1; exit }' "$d/$RUNS_LOG")" ]; then off=1; fi
+    if [ -n "$(awk -F '\t' -v id="$id" '$1 == id && ($2 == "uploaded" || $2 == "onlinecheck" || $2 == "checked" || $2 == "ready") { print 1; exit }' "$d/$RUNS_LOG")" ]; then on=1; fi
+  fi
+  for f in "$d"/report-"$id"-to-*.html "$d"/.plumb-online-"$id"-to-*; do
+    [ -e "$f" ] && on=1
+  done
+  for f in "$d"/.plumb-local-"$id"-to-*; do
+    [ -e "$f" ] && off=1
+  done
+  if [ "$off" -eq 1 ] && [ "$on" -eq 1 ]; then printf 'both'
+  elif [ "$on" -eq 1 ]; then printf 'online'
+  elif [ "$off" -eq 1 ]; then printf 'offline'
+  else printf '%s' '-'; fi
+}
+
+# show_rows <file of row_line rows>  -> the list table. Each column is as wide as
+# its longest value, so a long label or status does not push the next one out of line.
+show_rows() {
+  LC_ALL=C awk -F '\t' -v g="$GREY" -v b="$B" -v r="$R" '
+    { n++; for (i = 1; i <= 6; i++) { c[n, i] = $i; if (length($i) > w[i]) w[i] = length($i) } }
+    END {
+      split("RUN ID|LABEL|DATE|MODE|ON THIS MACHINE|ON THE SERVICE", h, "|")
+      for (i = 1; i <= 6; i++) if (length(h[i]) > w[i]) w[i] = length(h[i])
+      line = "  " g
+      for (i = 1; i <= 6; i++) line = line (i < 6 ? sprintf("%-" w[i] "s", h[i]) "  " : h[i])
+      print line r
+      for (k = 1; k <= n; k++) {
+        line = "  " b sprintf("%-" w[1] "s", c[k, 1]) r
+        for (i = 2; i <= 6; i++) line = line "  " (i < 6 ? sprintf("%-" w[i] "s", c[k, i]) : c[k, i])
+        print line
+      }
+    }' "$1"
 }
 
 # ---------------------------------------------------------------- check
