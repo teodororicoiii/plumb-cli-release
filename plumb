@@ -538,15 +538,17 @@ ${B}Where it looks${R}
 -d only names the folder. It never chooses between here and the service;
 --local and --remote do that.
 
-Every list shows the same columns: RUN ID, LABEL, DATE, MODE, LOCAL, REMOTE.
-  MODE    offline = never sent, online = sent to the service,
-          both = checked on this machine, then sent.
-  LOCAL   this folder: Collected, Checked 1.35: blocked, Uploaded, Checking,
-          Ready, Report downloaded, Unmasked. "not read" with --remote.
-  REMOTE  the service: Uploaded, Checked 1.35: blocked, Refused,
-          Upload incomplete, Deleting. "not asked" with --local.
-"none" means the run is not there: collected but never sent, or sent from
-another machine or by a colleague. The service lists runs of the whole account.
+Every list shows the same columns:
+  MODE          offline = never sent, online = sent to the service,
+                both = checked on this machine, then sent.
+  LAST STEP     the last command run here: collect, check --local, upload,
+                check, download, unmask.
+  LOCAL CHECK   the latest check made on this machine, such as 1.35: blocked.
+  REMOTE CHECK  the latest check made on the service, such as 1.35: review,
+                or not checked yet, upload incomplete, deleting, refused.
+                With --local it is the copy saved here, marked (saved).
+"-" means none. "not read" (--remote) and "not asked" (--local) mean that
+source was not looked at. The service lists runs of the whole account.
 
 ${B}Examples${R}
   ${PROG} list
@@ -1822,7 +1824,7 @@ show_run_remote() {
 cmd_list() {
   local dir="." dir_given=0 want="" ids="" id="" f="" label="" when="" count=0
   local mode="" set_up=0 host="" remote="" remote_ok=0 remote_why="" rc=0 here=0 there=0
-  local kind="" state="" uploaded="" name="" cut="" rows="" on=0 here_state=""
+  local kind="" state="" uploaded="" name="" cut="" rows="" on=0 here_state="" saved=0
   while [ $# -gt 0 ]; do
     case "$1" in
       -d|--dir)    need_value "$1" $# list; dir="$2"; dir_given=1; shift 2 ;;
@@ -1936,9 +1938,11 @@ cmd_list() {
   fi
 
   # ---- every run: one table for list, list --local and list --remote (0.29.7).
-  # The same six columns every time; the flag only decides which sources are read:
-  # LOCAL is this folder, REMOTE is the service. A column whose source was not read
-  # says so ("not read", "not asked"); "none" means the run is not there.
+  # The same seven columns every time; the flag only decides which sources are read.
+  # MODE: has the run left this machine. LAST STEP: the last command run here.
+  # LOCAL CHECK: the latest check made here. REMOTE CHECK: the latest check made on
+  # the service, asked fresh, or with --local the copy saved here, marked "(saved)".
+  # A column whose source was not read says so ("not read", "not asked").
   if [ "$mode" = "local" ]; then
     banner_note "Runs in ${dir}" "It reads this folder only. The service is not asked."
   elif [ "$mode" = "remote" ]; then
@@ -1953,18 +1957,17 @@ cmd_list() {
   # Runs with files in this folder.
   if [ "$mode" != "remote" ]; then
     for id in $ids; do
-      run_status "$dir" "$id"
       label="$(log_field "$dir" "$id" collected 4)"
       when="$(log_field "$dir" "$id" collected 3)"
       on=0
       if [ "$mode" = "local" ] || [ "$remote_ok" -ne 1 ]; then
-        state="not asked"
+        state="$(saved_remote_check "$dir" "$id")"
       else
-        state="$(remote_cell "$remote" "$id")"
+        state="$(remote_check_cell "$remote" "$id")"
         [ -n "$label" ] || label="$(remote_field "$remote" "$id" 12)"
-        [ "$state" = "none" ] || on=1
+        [ "$state" = "-" ] || on=1
       fi
-      row_line "$id" "$label" "$when" "$(run_mode "$dir" "$id" "$on")" "$RUN_STATUS" "$state" >> "$rows"
+      row_line "$id" "$label" "$when" "$(run_mode "$dir" "$id" "$on")" "$(last_step "$dir" "$id")" "$(local_check_cell "$dir" "$id")" "$state" >> "$rows"
     done
   fi
   # Runs the service holds that have no files in this folder.
@@ -1973,8 +1976,8 @@ cmd_list() {
       [ "$kind" = "R" ] || continue
       case " $ids " in *" $id "*) continue ;; esac
       if [ "$uploaded" = "-" ]; then when=""; else when="$(short_time "$uploaded")"; fi
-      if [ "$mode" = "remote" ]; then here_state="not read"; else here_state="none"; fi
-      row_line "$id" "$name" "$when" "online" "$here_state" "$(remote_cell "$remote" "$id")" >> "$rows"
+      if [ "$mode" = "remote" ]; then here_state="not read"; else here_state="-"; fi
+      row_line "$id" "$name" "$when" "online" "$here_state" "$here_state" "$(remote_check_cell "$remote" "$id")" >> "$rows"
     done < "$remote"
   fi
   [ -z "$remote" ] || rm -f "$remote"
@@ -1989,9 +1992,16 @@ cmd_list() {
     return 0
   fi
   show_rows "$rows"
+  if grep -q '(saved)' "$rows"; then saved=1; else saved=0; fi
   rm -f "$rows"
   printf '\n'
   info "MODE: offline = never sent · online = sent to the service · both = checked offline, then sent"
+  if [ "$mode" != "remote" ]; then
+    info "LAST STEP: the last command run here. LOCAL CHECK: made on this machine. REMOTE CHECK: made on the service."
+  else
+    info "REMOTE CHECK: the latest check made on the service."
+  fi
+  [ "$saved" -eq 0 ] || info "(saved) = the copy of an online check in this folder. The service was not asked."
   case "$mode" in
     local)
       info "$count run(s) in this folder. For one run: ${PROG} list <run id>"
@@ -2012,7 +2022,7 @@ cmd_list() {
   printf '\n'
 }
 
-# row_line <id> <label> <date> <mode> <this machine> <service>  -> one tab-separated
+# row_line <id> <label> <date> <mode> <last step> <local check> <remote check>  -> one tab-separated
 # row for show_rows. An empty value becomes "-", because read merges empty fields.
 row_line() {
   local v="" out="" i=0
@@ -2045,20 +2055,86 @@ run_mode() {
   else printf 'online'; fi
 }
 
+# last_step <folder> <run id>  -> the last command run for this run in this folder,
+# from the notebook: collect, check --local, upload, check, download, unmask, delete.
+last_step() {
+  [ -f "$1/$RUNS_LOG" ] || { printf '%s' '-'; return 0; }
+  awk -F '\t' -v id="$2" '$1 == id { e = $2 }
+    END {
+      if (e == "collected") s = "collect"
+      else if (e == "localcheck") s = "check --local"
+      else if (e == "uploaded") s = "upload"
+      else if (e == "onlinecheck" || e == "checked" || e == "ready") s = "check"
+      else if (e == "downloaded") s = "download"
+      else if (e == "unmasked") s = "unmask"
+      else if (e == "deleted") s = "delete"
+      else s = "-"
+      printf "%s", s
+    }' "$1/$RUNS_LOG"
+}
+
+# local_check_cell <folder> <run id>  -> "1.38: review", the latest check made on
+# this machine (check --local) whose result is still in the folder, or "-".
+local_check_cell() {
+  local t=""
+  [ -f "$1/$RUNS_LOG" ] || { printf '%s' '-'; return 0; }
+  t="$(awk -F '\t' -v id="$2" '$1 == id && $2 == "localcheck" { v = $4 } END { printf "%s", v }' "$1/$RUNS_LOG")"
+  if [ -n "$t" ] && [ -f "$1/.plumb-local-$2-to-$t" ]; then
+    local_verdict "$1/.plumb-local-$2-to-$t"; printf '%s: %s' "$t" "$VERDICT"
+  else
+    printf '%s' '-'
+  fi
+}
+
+# saved_remote_check <folder> <run id>  -> "1.38: review (saved)", the copy of the
+# latest online check kept in this folder, when the service is not asked; else "not asked".
+saved_remote_check() {
+  local t=""
+  [ -f "$1/$RUNS_LOG" ] && t="$(awk -F '\t' -v id="$2" '$1 == id && $2 == "onlinecheck" { v = $4 } END { printf "%s", v }' "$1/$RUNS_LOG")"
+  if [ -n "$t" ] && [ -f "$1/.plumb-online-$2-to-$t" ]; then
+    local_verdict "$1/.plumb-online-$2-to-$t"; printf '%s: %s (saved)' "$t" "$VERDICT"
+  else
+    printf 'not asked'
+  fi
+}
+
+# remote_check_cell <service runs file> <run id>  -> the latest check on the service:
+# "1.34: clear (2 checks)", "not checked yet", or the run's state when it is not
+# ready (upload incomplete, deleting, refused); "-" when the service has no such run.
+remote_check_cell() {
+  awk -F '\t' -v id="$2" '
+    $1 == "R" && $2 == id { state = $3; n = $9 + 0; code = $11 }
+    $1 == "C" && $2 == id { target = $4; verdict = $5 }
+    END {
+      if (state == "") out = "-"
+      else if (state == "uploaded" && n > 0) {
+        out = (target == "-" ? "?" : target)
+        if (verdict != "-" && verdict != "") out = out ": " verdict
+        if (n > 1) out = out " (" n " checks)"
+      }
+      else if (state == "uploaded")      out = "not checked yet"
+      else if (state == "awaiting_file") out = "upload incomplete"
+      else if (state == "deleting")      out = "deleting"
+      else if (state == "rejected")      out = "refused" (code != "-" && code != "" ? " (" code ")" : "")
+      else out = state
+      printf "%s", out
+    }' "$1"
+}
+
 # show_rows <file of row_line rows>  -> the list table. Each column is as wide as
 # its longest value, so a long label or status does not push the next one out of line.
 show_rows() {
   LC_ALL=C awk -F '\t' -v g="$GREY" -v b="$B" -v r="$R" '
-    { n++; for (i = 1; i <= 6; i++) { c[n, i] = $i; if (length($i) > w[i]) w[i] = length($i) } }
+    { n++; for (i = 1; i <= 7; i++) { c[n, i] = $i; if (length($i) > w[i]) w[i] = length($i) } }
     END {
-      split("RUN ID|LABEL|DATE|MODE|LOCAL|REMOTE", h, "|")
-      for (i = 1; i <= 6; i++) if (length(h[i]) > w[i]) w[i] = length(h[i])
+      split("RUN ID|LABEL|DATE|MODE|LAST STEP|LOCAL CHECK|REMOTE CHECK", h, "|")
+      for (i = 1; i <= 7; i++) if (length(h[i]) > w[i]) w[i] = length(h[i])
       line = "  " g
-      for (i = 1; i <= 6; i++) line = line (i < 6 ? sprintf("%-" w[i] "s", h[i]) "  " : h[i])
+      for (i = 1; i <= 7; i++) line = line (i < 7 ? sprintf("%-" w[i] "s", h[i]) "  " : h[i])
       print line r
       for (k = 1; k <= n; k++) {
         line = "  " b sprintf("%-" w[1] "s", c[k, 1]) r
-        for (i = 2; i <= 6; i++) line = line "  " (i < 6 ? sprintf("%-" w[i] "s", c[k, i]) : c[k, i])
+        for (i = 2; i <= 7; i++) line = line "  " (i < 7 ? sprintf("%-" w[i] "s", c[k, i]) : c[k, i])
         print line
       }
     }' "$1"
