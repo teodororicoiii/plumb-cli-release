@@ -21,7 +21,7 @@
 
 set -u
 
-VERSION="0.29.7"
+VERSION="0.29.8"
 PROG="plumb"
 TAGLINE="The platform for Kubernetes upgrade readiness and compatibility checks"
 
@@ -547,8 +547,8 @@ Every list shows the same columns:
   REMOTE CHECK  the latest check made on the service, such as 1.35: review,
                 or not checked yet, upload incomplete, deleting, refused.
                 With --local it is the copy saved here, marked (saved).
-"-" means none. "not read" (--remote) and "not asked" (--local) mean that
-source was not looked at. The service lists runs of the whole account.
+"-" means none. "not shown" means the list left that part out: --remote does
+not read this folder, and --local does not ask the service. The service lists runs of the whole account.
 
 ${B}Examples${R}
   ${PROG} list
@@ -1824,7 +1824,7 @@ show_run_remote() {
 cmd_list() {
   local dir="." dir_given=0 want="" ids="" id="" f="" label="" when="" count=0
   local mode="" set_up=0 host="" remote="" remote_ok=0 remote_why="" rc=0 here=0 there=0
-  local kind="" state="" uploaded="" name="" cut="" rows="" on=0 here_state="" saved=0
+  local kind="" state="" uploaded="" name="" cut="" rows="" on=0 here_state="" saved=0 hidden=0
   while [ $# -gt 0 ]; do
     case "$1" in
       -d|--dir)    need_value "$1" $# list; dir="$2"; dir_given=1; shift 2 ;;
@@ -1942,7 +1942,8 @@ cmd_list() {
   # MODE: has the run left this machine. LAST STEP: the last command run here.
   # LOCAL CHECK: the latest check made here. REMOTE CHECK: the latest check made on
   # the service, asked fresh, or with --local the copy saved here, marked "(saved)".
-  # A column whose source was not read says so ("not read", "not asked").
+  # A column whose source was left out says "not shown", and a line under the table
+  # says how to see it.
   if [ "$mode" = "local" ]; then
     banner_note "Runs in ${dir}" "It reads this folder only. The service is not asked."
   elif [ "$mode" = "remote" ]; then
@@ -1976,7 +1977,7 @@ cmd_list() {
       [ "$kind" = "R" ] || continue
       case " $ids " in *" $id "*) continue ;; esac
       if [ "$uploaded" = "-" ]; then when=""; else when="$(short_time "$uploaded")"; fi
-      if [ "$mode" = "remote" ]; then here_state="not read"; else here_state="-"; fi
+      if [ "$mode" = "remote" ]; then here_state="not shown"; else here_state="-"; fi
       row_line "$id" "$name" "$when" "online" "$here_state" "$here_state" "$(remote_check_cell "$remote" "$id")" >> "$rows"
     done < "$remote"
   fi
@@ -1993,6 +1994,7 @@ cmd_list() {
   fi
   show_rows "$rows"
   if grep -q '(saved)' "$rows"; then saved=1; else saved=0; fi
+  hidden="$(awk -F '\t' '$5 == "not shown" || $7 == "not shown" { n = 1 } END { print n + 0 }' "$rows")"
   rm -f "$rows"
   printf '\n'
   info "MODE: offline = never sent · online = sent to the service · both = checked offline, then sent"
@@ -2005,17 +2007,22 @@ cmd_list() {
   case "$mode" in
     local)
       info "$count run(s) in this folder. For one run: ${PROG} list <run id>"
-      if [ "$set_up" -eq 1 ]; then
-        info "The service was not asked (--local). For both: ${PROG} list"
+      if [ "$set_up" -eq 1 ] && [ "$hidden" -eq 1 ]; then
+        info "not shown = left out by --local. To see everything: ${PROG} list"
+      elif [ "$set_up" -eq 1 ]; then
+        info "The service was not asked (--local). To see everything: ${PROG} list"
+      elif [ "$hidden" -eq 1 ]; then
+        info "not shown = ${PROG} is not set up for the service. To set it up: ${PROG} configure"
       else
         info "Only this folder is shown: ${PROG} is not set up for the service ('${PROG} configure')."
       fi ;;
     remote)
       info "$count run(s) on the service. For one run: ${PROG} list <run id> --remote"
       [ -z "$cut" ] || warn "The service listed $cut runs and has more. Older ones are not shown."
-      info "This folder was not read (--remote). For both: ${PROG} list" ;;
+      info "not shown = left out by --remote. To see everything: ${PROG} list" ;;
     *)
       info "$count run(s). For one run: ${PROG} list <run id>"
+      [ "$hidden" -eq 0 ] || info "not shown = the service did not answer this time. The reason is above the table."
       [ -z "$cut" ] || warn "The service listed $cut runs and has more. Older ones are not shown."
       info "This folder only: ${PROG} list --local    The service only: ${PROG} list --remote" ;;
   esac
@@ -2087,14 +2094,14 @@ local_check_cell() {
 }
 
 # saved_remote_check <folder> <run id>  -> "1.38: review (saved)", the copy of the
-# latest online check kept in this folder, when the service is not asked; else "not asked".
+# latest online check kept in this folder, when the service is not asked; else "not shown".
 saved_remote_check() {
   local t=""
   [ -f "$1/$RUNS_LOG" ] && t="$(awk -F '\t' -v id="$2" '$1 == id && $2 == "onlinecheck" { v = $4 } END { printf "%s", v }' "$1/$RUNS_LOG")"
   if [ -n "$t" ] && [ -f "$1/.plumb-online-$2-to-$t" ]; then
     local_verdict "$1/.plumb-online-$2-to-$t"; printf '%s: %s (saved)' "$t" "$VERDICT"
   else
-    printf 'not asked'
+    printf 'not shown'
   fi
 }
 
