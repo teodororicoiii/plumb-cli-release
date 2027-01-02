@@ -538,13 +538,15 @@ ${B}Where it looks${R}
 -d only names the folder. It never chooses between here and the service;
 --local and --remote do that.
 
-A run can be in one place and not the other: collected but never sent
-("Not on the service"), or sent from another machine or by a colleague
-("No files here"). The service lists runs of the whole account.
-
-Local status words: Collected, Uploaded, Checking, Ready, Report downloaded,
-Unmasked. "checked 1.35: blocked" is the latest local check. On the service:
-Uploaded, Checked, Refused, Upload not finished, Being deleted.
+Every list shows the same columns: RUN ID, LABEL, DATE, MODE, LOCAL, REMOTE.
+  MODE    offline = never sent, online = sent to the service,
+          both = checked on this machine, then sent.
+  LOCAL   this folder: Collected, Checked 1.35: blocked, Uploaded, Checking,
+          Ready, Report downloaded, Unmasked. "not read" with --remote.
+  REMOTE  the service: Uploaded, Checked 1.35: blocked, Refused,
+          Upload incomplete, Deleting. "not asked" with --local.
+"none" means the run is not there: collected but never sent, or sent from
+another machine or by a colleague. The service lists runs of the whole account.
 
 ${B}Examples${R}
   ${PROG} list
@@ -1655,7 +1657,7 @@ run_status() {
   esac
   if [ -n "$f" ] && [ -f "$f" ]; then
     local_verdict "$f"
-    checked="checked ${lt#* }: $VERDICT"
+    checked="Checked ${lt#* }: $VERDICT"
   fi
   RUN_STEP=""
   if [ "$unmasked" -eq 1 ] || [ -n "$(log_field "$d" "$id" unmasked 3)" ]; then
@@ -1663,20 +1665,20 @@ run_status() {
   elif [ "$report" -eq 1 ]; then
     RUN_STATUS="Report downloaded"; RUN_STEP=5; RUN_NEXT="${PROG} unmask -r KEEP-reference-$id.yaml -i ${report_name}"
   elif [ "$CHECK_STATE" = "ready" ]; then
-    RUN_STATUS="Ready for ${CHECK_TARGET}"; RUN_NEXT="${PROG} summary $id"
+    RUN_STATUS="Ready ${CHECK_TARGET}"; RUN_NEXT="${PROG} summary $id"
   elif [ "$CHECK_STATE" = "checking" ]; then
-    RUN_STATUS="Checking for ${CHECK_TARGET}"; RUN_NEXT="${PROG} status $id   ${DIM}again in a moment${R}"
+    RUN_STATUS="Checking ${CHECK_TARGET}"; RUN_NEXT="${PROG} status $id   ${DIM}again in a moment${R}"
   elif [ "$sent" = "uploaded" ]; then
     if [ -n "$checked" ] && [ "${lt%% *}" = "onlinecheck" ]; then
-      RUN_STATUS="Uploaded, $checked"; RUN_STEP=4; RUN_NEXT="${PROG} download $id"
+      RUN_STATUS="$checked"; RUN_STEP=4; RUN_NEXT="${PROG} download $id"
     elif [ -n "$checked" ]; then
-      RUN_STATUS="Uploaded, $checked"; RUN_NEXT="${PROG} summary $id"
+      RUN_STATUS="$checked"; RUN_NEXT="${PROG} summary $id"
     else
-      RUN_STATUS="Uploaded, not checked yet"; RUN_STEP=3; RUN_NEXT="${PROG} check $id --target <version>"
+      RUN_STATUS="Uploaded"; RUN_STEP=3; RUN_NEXT="${PROG} check $id --target <version>"
     fi
   else
     if [ -n "$checked" ]; then
-      RUN_STATUS="Collected, $checked"; RUN_NEXT="${PROG} summary $id"
+      RUN_STATUS="$checked"; RUN_NEXT="${PROG} summary $id"
     else
       RUN_STATUS="Collected"; RUN_STEP=2; RUN_NEXT="${PROG} upload $id"
     fi
@@ -1728,15 +1730,15 @@ remote_cell() {
     $1 == "R" && $2 == id { state = $3; n = $9 + 0; code = $11 }
     $1 == "C" && $2 == id { target = $4; verdict = $5 }
     END {
-      if (state == "") out = "Not on the service"
+      if (state == "") out = "none"
       else if (state == "uploaded" && n > 0) {
         out = "Checked " (target == "-" ? "?" : target)
         if (verdict != "-" && verdict != "") out = out ": " verdict
         if (n > 1) out = out " (" n " checks)"
       }
-      else if (state == "uploaded")      out = "Uploaded, not checked yet"
-      else if (state == "awaiting_file") out = "Upload not finished"
-      else if (state == "deleting")      out = "Being deleted"
+      else if (state == "uploaded")      out = "Uploaded"
+      else if (state == "awaiting_file") out = "Upload incomplete"
+      else if (state == "deleting")      out = "Deleting"
       else if (state == "rejected")      out = "Refused" (code != "-" && code != "" ? " (" code ")" : "")
       else out = state
       printf "%s", out
@@ -1934,8 +1936,9 @@ cmd_list() {
   fi
 
   # ---- every run: one table for list, list --local and list --remote (0.29.7).
-  # The same six columns every time; the flag only decides which sources are read.
-  # A column whose source was not read says so ("not asked", "not read").
+  # The same six columns every time; the flag only decides which sources are read:
+  # LOCAL is this folder, REMOTE is the service. A column whose source was not read
+  # says so ("not read", "not asked"); "none" means the run is not there.
   if [ "$mode" = "local" ]; then
     banner_note "Runs in ${dir}" "It reads this folder only. The service is not asked."
   elif [ "$mode" = "remote" ]; then
@@ -1959,7 +1962,7 @@ cmd_list() {
       else
         state="$(remote_cell "$remote" "$id")"
         [ -n "$label" ] || label="$(remote_field "$remote" "$id" 12)"
-        [ "$state" = "Not on the service" ] || on=1
+        [ "$state" = "none" ] || on=1
       fi
       row_line "$id" "$label" "$when" "$(run_mode "$dir" "$id" "$on")" "$RUN_STATUS" "$state" >> "$rows"
     done
@@ -1970,7 +1973,7 @@ cmd_list() {
       [ "$kind" = "R" ] || continue
       case " $ids " in *" $id "*) continue ;; esac
       if [ "$uploaded" = "-" ]; then when=""; else when="$(short_time "$uploaded")"; fi
-      if [ "$mode" = "remote" ]; then here_state="not read"; else here_state="No files here"; fi
+      if [ "$mode" = "remote" ]; then here_state="not read"; else here_state="none"; fi
       row_line "$id" "$name" "$when" "online" "$here_state" "$(remote_cell "$remote" "$id")" >> "$rows"
     done < "$remote"
   fi
@@ -1988,7 +1991,7 @@ cmd_list() {
   show_rows "$rows"
   rm -f "$rows"
   printf '\n'
-  info "MODE: offline = checked on this machine only, online = sent to the service, both = checked both ways."
+  info "MODE: offline = never sent · online = sent to the service · both = checked offline, then sent"
   case "$mode" in
     local)
       info "$count run(s) in this folder. For one run: ${PROG} list <run id>"
@@ -2022,9 +2025,9 @@ row_line() {
   printf '%s\n' "$out"
 }
 
-# run_mode <folder> <run id> <on the service 0|1>  -> offline, online, both or -
-# offline: a check was made on this machine (check --local) and nothing was sent.
-# online: the run was uploaded or checked on the service. both: the two.
+# run_mode <folder> <run id> <on the service 0|1>  -> offline, online or both
+# offline: never sent (collected, or checked with check --local). online: sent to
+# the service. both: checked on this machine, and sent to the service.
 run_mode() {
   local d="$1" id="$2" on="$3" off=0 f=""
   if [ -f "$d/$RUNS_LOG" ]; then
@@ -2037,10 +2040,9 @@ run_mode() {
   for f in "$d"/.plumb-local-"$id"-to-*; do
     [ -e "$f" ] && off=1
   done
-  if [ "$off" -eq 1 ] && [ "$on" -eq 1 ]; then printf 'both'
-  elif [ "$on" -eq 1 ]; then printf 'online'
-  elif [ "$off" -eq 1 ]; then printf 'offline'
-  else printf '%s' '-'; fi
+  if [ "$on" -eq 0 ]; then printf 'offline'
+  elif [ "$off" -eq 1 ]; then printf 'both'
+  else printf 'online'; fi
 }
 
 # show_rows <file of row_line rows>  -> the list table. Each column is as wide as
@@ -2049,7 +2051,7 @@ show_rows() {
   LC_ALL=C awk -F '\t' -v g="$GREY" -v b="$B" -v r="$R" '
     { n++; for (i = 1; i <= 6; i++) { c[n, i] = $i; if (length($i) > w[i]) w[i] = length($i) } }
     END {
-      split("RUN ID|LABEL|DATE|MODE|ON THIS MACHINE|ON THE SERVICE", h, "|")
+      split("RUN ID|LABEL|DATE|MODE|LOCAL|REMOTE", h, "|")
       for (i = 1; i <= 6; i++) if (length(h[i]) > w[i]) w[i] = length(h[i])
       line = "  " g
       for (i = 1; i <= 6; i++) line = line (i < 6 ? sprintf("%-" w[i] "s", h[i]) "  " : h[i])
