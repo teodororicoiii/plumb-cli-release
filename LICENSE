@@ -1,0 +1,31 @@
+Plumb Licence
+
+Copyright (c) 2026 Teodoro A. Rico III. All rights reserved.
+
+1. What you may do
+   You may download, copy and run this software, free of charge, to check
+   Kubernetes clusters that you own or are authorised to manage. You may keep
+   as many unchanged copies as you need for that purpose.
+
+2. What you may not do
+   You may not change this software, pass on changed copies, sell it, or
+   offer it to others as a service. You may not remove this notice or the
+   copyright line.
+
+3. The Plumb service
+   Use of the online Plumb service, including accounts and API keys, is not
+   covered by this licence. It is covered by the terms shown when you sign up.
+
+4. No warranty
+   This software is provided "as is", without warranty of any kind, express
+   or implied, including the warranties of merchantability, fitness for a
+   particular purpose and non-infringement. It reports what it finds; the
+   decision to upgrade a cluster, and the result, are yours.
+
+5. Limit of liability
+   To the extent the law allows, the copyright holder is not liable for any
+   claim, damage or other liability arising from the software or its use.
+
+6. Ending
+   This licence ends automatically if you break it. You must then stop using
+   the software and delete your copies.

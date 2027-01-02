@@ -1,0 +1,6 @@
+# Run files hold cluster data and real names: never commit them.
+KEEP-*
+UPLOAD-*
+todos-*
+report-*.html
+.plumb-*
